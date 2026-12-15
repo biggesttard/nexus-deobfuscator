@@ -36,6 +36,7 @@ class Block:
 
 
 _CONSTANT_PUSH = {'PUSH_TRUE': True, 'PUSH_FALSE': False, 'PUSH_NIL': None}
+_LITERAL_PUSH = set(_CONSTANT_PUSH) | {'LOAD_CONSTANT', 'PUSH_LITERAL'}
 
 
 def _truthy(value):
@@ -50,7 +51,10 @@ class FlowGraph:
         if prototype.entry not in self.by_pc:
             raise StructureError(f'{prototype.identifier}: entry PC is invalid')
         self.folded = {}
+        self.skip = {}
         self._fold_constant_branches()
+        self._skip_dead_pushes()
+        self.start = self._resolve(prototype.entry)
         self.reachable = self._reachable()
         self._build_blocks()
         self._dominators()
@@ -65,6 +69,9 @@ class FlowGraph:
         return pc
 
     def successors(self, pc):
+        return [self._resolve(target) for target in self._raw_successors(pc)]
+
+    def _raw_successors(self, pc):
         item = self.by_pc[pc]
         if item.control_flow in {'return', 'guard-return'} or item.operation.startswith('RETURN'):
             return []
@@ -75,6 +82,43 @@ class FlowGraph:
         if item.control_flow in {'conditional-branch', 'iterator-branch'}:
             return [self._target(item.operand), self._target(item.next_pc)]
         return [self._target(item.next_pc)]
+
+    def _resolve(self, pc):
+        """Follow ``skip`` past push-then-pop junk to the next real instruction."""
+        seen = set()
+        while pc in self.skip:
+            if pc in seen:
+                raise StructureError(f'{self.prototype.identifier}: junk instructions form a cycle')
+            seen.add(pc)
+            pc = self.skip[pc]
+        return pc
+
+    def _skip_dead_pushes(self):
+        """Mark ``PUSH <literal>; POP`` pairs as no-ops.
+
+        The obfuscator inserts these anywhere, including in front of a generic-for
+        ``ITERATOR_NEXT``, where they would otherwise hide the loop header. The pair
+        is skipped only when the POP has no other predecessor, so it is stack-neutral
+        on every path.
+        """
+        preds = {}
+        for pc in self.by_pc:
+            for target in self._raw_successors(pc):
+                preds.setdefault(target, []).append(pc)
+        for pc, item in self.by_pc.items():
+            if item.operation not in _LITERAL_PUSH or pc in self.folded:
+                continue
+            if item.control_flow != 'fallthrough':
+                continue
+            following = self._raw_successors(pc)
+            if len(following) != 1 or following[0] == EXIT:
+                continue
+            pop = self.by_pc[following[0]]
+            if pop.operation != 'POP' or preds.get(pop.pc) != [pc] or pop.pc in self.folded:
+                continue
+            after = self._raw_successors(pop.pc)
+            if len(after) == 1:
+                self.skip[pc] = after[0]
 
     def _instruction_preds(self, pcs):
         preds = {pc: [] for pc in pcs}
@@ -137,7 +181,7 @@ class FlowGraph:
 
     def _reachable(self):
         seen = set()
-        pending = [self.prototype.entry]
+        pending = [self.start]
         while pending:
             pc = pending.pop()
             if pc in seen or pc == EXIT:
@@ -153,7 +197,7 @@ class FlowGraph:
 
     def _build_blocks(self):
         preds = self._instruction_preds(self.reachable)
-        leaders = {self.prototype.entry}
+        leaders = {self.start}
         for pc in self.reachable:
             incoming = preds[pc]
             if len(incoming) != 1 or self._is_branch(incoming[0]):
@@ -185,7 +229,7 @@ class FlowGraph:
             for target in block.targets:
                 if target != EXIT:
                     self.blocks[target].preds.append(block.start)
-        self.entry = self.prototype.entry
+        self.entry = self.start
 
     def succ(self, node):
         return [target for target in self.blocks[node].targets]

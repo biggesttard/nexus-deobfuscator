@@ -170,8 +170,8 @@ class FunctionEmitter:
     # Scope analysis
     def _scope_chains(self):
         graph = self.graph
-        chains = {self.proto.entry: (self.root_scope,)}
-        pending = [self.proto.entry]
+        chains = {self.graph.start: (self.root_scope,)}
+        pending = [self.graph.start]
         while pending:
             pc = pending.pop()
             chain = chains[pc]
@@ -1196,7 +1196,7 @@ class FunctionEmitter:
         entry_out = []
         if self.root_scope.vars or True:
             entry_out.append(ScopeDecl(self.root_scope))
-        body, _ = self.path(self.proto.entry, None, _Ctx(None), [], out=entry_out)
+        body, _ = self.path(self.graph.start, None, _Ctx(None), [], out=entry_out)
         function = Function(self.params, self.vararg, body, self.proto.identifier)
         function.root_scope = self.root_scope
         return function
