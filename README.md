@@ -1,12 +1,24 @@
+<div align="center">
+
 # NexusServices Deobfuscator
 
-![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue?logo=python&logoColor=white)
-![License](https://img.shields.io/badge/license-MIT-green)
-![Tests](https://img.shields.io/badge/tests-36%20passing-brightgreen)
+**Static deobfuscator and decompiler for Lua/Luau scripts protected by NexusServices**
 
-A static deobfuscator for Lua protected by **NexusServices** (obfuscating.lol), the stack-VM obfuscator used to lock down Roblox scripts. It never executes the protected script. It parses the wrapper, decodes the payload, and recovers the randomised VM's handler table. It then rebuilds the bytecode and decompiles it back to structured Lua you can actually read, edit, and search.
+[![Tests](https://github.com/biggesttard/nexus-deobfuscator/actions/workflows/tests.yml/badge.svg)](https://github.com/biggesttard/nexus-deobfuscator/actions/workflows/tests.yml)
+![Python](https://img.shields.io/badge/python-3.11%2B-blue?logo=python&logoColor=white)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-No network. Python 3.11+.
+[Demo](#demo) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Library](#library) · [Limitations](#limitations)
+
+</div>
+
+---
+
+A static deobfuscator for Lua protected by **NexusServices** (obfuscating.lol), the stack-VM obfuscator used to lock down Roblox scripts. It parses the wrapper, decodes the payload, and recovers the randomised VM's handler table. It then rebuilds the bytecode and decompiles it back to structured Lua you can actually read, edit, and search.
+
+- **Fully static.** The protected script is never executed, and nothing touches the network.
+- **Verified.** A differential checker runs the recovered source against a literal translation of the bytecode in real Lua and compares every observable effect.
+- **Readable output.** Real `if`/`while`/`for` structure, `local`s, method calls, closures, and context-aware variable names. No `goto` soup.
 
 ---
 
@@ -229,7 +241,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-The suite has 36 tests. They cover all three payload copies of every sample, malformed varints, stack analysis, synthetic VM programs executed under real Lua, CLI round trips, fingerprint selection, and real-Lua differential runs of every sample. A full run takes a few minutes.
+The suite has 36 tests and runs on every push via GitHub Actions. They cover all three payload copies of every sample, malformed varints, stack analysis, synthetic VM programs executed under real Lua, CLI round trips, fingerprint selection, and real-Lua differential runs of every sample. A full run takes a few minutes.
 
 ---
 
@@ -262,9 +274,17 @@ nexus_deobfuscator/
 
 samples/            Protected scripts used by the tests
 examples/           Deobfuscated output for each sample
-docs/PLAN.md        Design notes and implementation status
 tests/              pytest suite
+.github/workflows/  CI (runs the full test suite)
 ```
+
+---
+
+## Limitations
+
+- **Names, comments and formatting are gone.** The obfuscator erases them, so variables get generated names (`v12`, `arg2`) unless context gives a better one, such as `GetService("Players")` → `Players`.
+- **Irreducible control flow is not structured.** If a function can't be expressed with `if`/`while`/`for`, `decompile` falls back to the literal translation for that output and prints a note on stderr. Pass `--strict` to make that an error instead.
+- **Built against the NexusServices wrapper family in [`samples/`](samples).** Other versions of the obfuscator may change the wrapper layout. Unknown handlers or structures are reported as errors, never silently skipped or guessed.
 
 ---
 

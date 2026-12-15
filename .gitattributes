@@ -4,3 +4,4 @@ samples/** -text
 *.md text eol=lf
 *.toml text eol=lf
 examples/*.luau text eol=lf
+*.yml text eol=lf
