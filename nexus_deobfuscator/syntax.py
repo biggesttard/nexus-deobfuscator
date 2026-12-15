@@ -1,0 +1,100 @@
+"""Lua syntax helpers, used by ``wrapper`` and ``handlers``.
+
+Thin helpers over ``luaparser``: parsing, tree walking, name lookup, source
+rendering, and a small, explicit evaluator for the integer expressions found
+in wrapper constants (arithmetic, comparisons, ``math.floor``). Only that
+whitelisted numeric language is evaluated. No Lua from the input is ever run.
+"""
+
+import math
+import operator
+from luaparser import ast
+from luaparser import astnodes as n
+from .errors import RecoveryError
+
+
+def walk(node):
+    if isinstance(node, n.Node):
+        yield node
+        for key, value in vars(node).items():
+            if key.startswith('_') or key == 'comments':
+                continue
+            if isinstance(value, n.Node):
+                yield from walk(value)
+            elif isinstance(value, list):
+                for child in value:
+                    yield from walk(child)
+
+
+def source(node):
+    return ast.to_lua_source(node)
+
+
+def name(node):
+    return node.id if isinstance(node, n.Name) else None
+
+
+def assignments(block):
+    return [x for x in block.body if isinstance(x, (n.Assign, n.LocalAssign))]
+
+
+def has_name(node, identifier):
+    return any(isinstance(x, n.Name) and x.id == identifier for x in walk(node))
+
+
+OPS = {
+    'AddOp': operator.add, 'SubOp': operator.sub, 'MultOp': operator.mul,
+    'FloatDivOp': operator.truediv, 'FloorDivOp': operator.floordiv,
+    'ModOp': operator.mod, 'ExpoOp': operator.pow,
+    'EqToOp': operator.eq, 'NotEqToOp': operator.ne,
+    'LessThanOp': operator.lt, 'LessOrEqThanOp': operator.le,
+    'GreaterThanOp': operator.gt, 'GreaterOrEqThanOp': operator.ge,
+}
+
+
+def number(node, env=None, *, numeric_mode='lua'):
+    """Fold arithmetic, not calls to input-defined Lua functions or host code."""
+    env = env or {}
+    if isinstance(node, n.Number):
+        return node.n
+    if isinstance(node, n.Name) and node.id in env:
+        return env[node.id]
+    kind = type(node).__name__
+    if kind in OPS:
+        left = number(node.left, env, numeric_mode=numeric_mode)
+        right = number(node.right, env, numeric_mode=numeric_mode)
+        if numeric_mode == 'signed32-generator':
+            if kind == 'MultOp':
+                return (left * right + 2**31) % 2**32 - 2**31
+            if kind == 'ModOp':
+                # The producer's integer remainder truncates toward zero.
+                return (abs(left) % abs(right)) * (-1 if left < 0 else 1)
+        return OPS[kind](left, right)
+    if kind == 'UMinusOp':
+        return -number(node.operand, env, numeric_mode=numeric_mode)
+    if isinstance(node, n.Call) and source(node.func) == 'math.floor' and len(node.args) == 1:
+        return math.floor(number(node.args[0], env, numeric_mode=numeric_mode))
+    if isinstance(node, n.Index):
+        return number(node.value, env, numeric_mode=numeric_mode)[
+            number(node.idx, env, numeric_mode=numeric_mode)]
+    raise RecoveryError(f'Unsupported numeric expression: {source(node)[:140]}')
+
+
+def integer(node, env=None, *, numeric_mode='lua'):
+    value = number(node, env, numeric_mode=numeric_mode)
+    if not isinstance(value, (int, float)) or int(value) != value:
+        raise RecoveryError('Expected an integer constant')
+    return int(value)
+
+
+def table_numbers(node):
+    if not isinstance(node, n.Table):
+        raise RecoveryError('Expected a numeric metadata table')
+    return [integer(x.value) for x in node.fields]
+
+
+def parse(text):
+    try:
+        return ast.parse(text)
+    except Exception as exc:
+        raise RecoveryError(f'Lua parse failed: {exc}') from exc

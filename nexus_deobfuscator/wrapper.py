@@ -1,0 +1,266 @@
+"""Wrapper parser: stage 1 of the deobfuscation pipeline.
+
+Parses a NexusServices-protected script into a Lua AST and pulls out every
+build-specific parameter the loader uses, located by code shape rather than by
+the randomised variable names:
+
+  * the three encoded payload strings and the custom base-85 alphabet,
+  * per-copy seeds, lengths, Adler-32 checksums and permutation keys,
+  * the arithmetic byte-transform chain and the integrity/stream constants,
+  * the string-cipher key and the per-PC opcode formula,
+  * the VM dispatch function and the body of every opcode handler.
+
+Input:  the protected script's source text.
+Output: a ``Wrapper`` record consumed by every later stage.
+Nothing in the script is executed.
+"""
+
+from dataclasses import dataclass, field
+import hashlib
+from luaparser import astnodes as n
+from .errors import RecoveryError
+from .variant import genuine_variant
+from .syntax import assignments, integer, name, parse, source, table_numbers, walk
+
+U32 = 2**32
+
+
+@dataclass
+class ByteTransform:
+    seed: int
+    multiplier: int
+    increment: int
+    divisor: int
+    position_step: int
+    sign: int
+    scale: int
+
+    def apply(self, blob):
+        result = bytearray(len(blob))
+        state = self.seed
+        for index, value in enumerate(blob, 1):
+            state = (state * self.multiplier + self.increment) % U32
+            mask = (state // self.divisor % 256 + index * self.position_step) % 256
+            result[index - 1] = ((value + self.sign * mask) * self.scale) % 256
+        return bytes(result)
+
+
+@dataclass
+class PostTransform:
+    seed: int
+    multiplier: int
+    increment: int
+    divisor: int
+    position_expression: object = field(repr=False)
+    position_index: str
+
+    def position(self, zero_based_index, numeric_mode='lua'):
+        return integer(self.position_expression, {self.position_index: zero_based_index + 1},
+                       numeric_mode=numeric_mode)
+
+
+@dataclass
+class Wrapper:
+    source_hash: str
+    payloads: list[str]
+    alphabet: str
+    seeds: list[int]
+    checksums: list[int]
+    lengths: list[int]
+    permutation_multipliers: list[int]
+    permutation_addends: list[int]
+    before: list[ByteTransform]
+    integrity_seed: int
+    integrity_multiplier: int
+    stream_multiplier: int
+    stream_increment: int
+    modulus: int
+    after: list[PostTransform]
+    signature: bytes
+    rolling_seed: int
+    rolling_expected: int
+    constant_key: int
+    dispatch_add: int
+    dispatch_modulus: int
+    opcode_header: int
+    opcode_pc_multiplier: int
+    dispatch_function: object = field(repr=False)
+    handlers: dict = field(repr=False)
+    interpreter: object = field(repr=False)
+    body: list = field(repr=False)
+    # Payload copy a genuine environment loads; the other two are decoys (see variant.py).
+    genuine_variant: int | None = None
+
+
+def affine(update, state):
+    increment = integer(update, {state: 0})
+    multiplier = (integer(update, {state: 1}) - increment) % U32
+    for probe in [17, 65535, U32 - 1]:
+        if integer(update, {state: probe}) != (probe * multiplier + increment) % U32:
+            raise RecoveryError('State recurrence is not supported affine u32 arithmetic')
+    return multiplier, increment
+
+
+def floor_divisor(node, state):
+    for part in walk(node):
+        if isinstance(part, n.Call) and source(part.func) == 'math.floor':
+            arg = part.args[0]
+            if type(arg).__name__ == 'FloatDivOp' and name(arg.left) == state:
+                return integer(arg.right)
+    raise RecoveryError('Missing state-byte extraction divisor')
+
+
+def extract_pre(function):
+    initial = {name(x.targets[0]): x.values[0] for x in assignments(function.body) if x.values}
+    loops = [x for x in function.body.body if isinstance(x, n.Fornum)]
+    update = next(x for x in assignments(loops[0].body) if isinstance(x, n.Assign) and isinstance(x.targets[0], n.Name))
+    state = name(update.targets[0])
+    multiplier, increment = affine(update.values[0], state)
+    mask_assignment = next(x for x in assignments(loops[0].body) if x is not update and not any(isinstance(v, n.Call) and source(v.func) == 'string.char' for v in walk(x)))
+    mask_expr = mask_assignment.values[0]
+    index = name(loops[0].target)
+    step = integer(mask_expr, {state: 0, index: 1})
+    if integer(mask_expr, {state: 0, index: 2}) != step * 2 % 256:
+        raise RecoveryError('Unsupported pre-transform position mask')
+    output = next(x for x in walk(function) if isinstance(x, n.Call) and source(x.func) == 'string.char')
+    multiply = output.args[0].left
+    if type(multiply).__name__ != 'MultOp':
+        raise RecoveryError('Unsupported byte transform output')
+    sign = 1 if type(multiply.left).__name__ == 'AddOp' else -1
+    return ByteTransform(integer(initial[state]), multiplier, increment,
+                         floor_divisor(mask_expr, state), step, sign, integer(multiply.right))
+
+
+def uses_fixed_multiplier(function, multiplier):
+    has_unpositioned_subtraction = False
+    has_byte_shift = False
+    for loop in function.body.body:
+        if not isinstance(loop, n.Fornum):
+            continue
+        for statement in assignments(loop.body):
+            if not isinstance(statement, n.Assign) or not statement.values:
+                continue
+            target = name(statement.targets[0])
+            expression = statement.values[0]
+            if not (target and type(expression).__name__ == 'ModOp'
+                    and type(expression.left).__name__ == 'AddOp'
+                    and type(expression.left.left).__name__ == 'MultOp'
+                    and name(expression.left.left.left) == target):
+                continue
+            try:
+                fixed = integer(expression.left.left.right) == multiplier
+            except RecoveryError:
+                fixed = False
+            if fixed:
+                for part in walk(loop):
+                    if not (isinstance(part, n.Call) and source(part.func) == 'math.floor'
+                            and type(part.args[0]).__name__ == 'FloatDivOp'):
+                        continue
+                    try:
+                        has_byte_shift = integer(part.args[0].right) == 65536
+                    except RecoveryError:
+                        continue
+                    if has_byte_shift:
+                        break
+    for call in walk(function):
+        if not isinstance(call, n.Call) or source(call.func) != 'string.char':
+            continue
+        expression = call.args[0]
+        if (type(expression).__name__ == 'ModOp'
+                and type(expression.left).__name__ == 'SubOp'
+                and type(expression.left.left).__name__ in {'Call', 'Invoke'}
+                and ':byte' in source(expression.left.left)
+                and type(expression.left.right).__name__ != 'SubOp'):
+            has_unpositioned_subtraction = True
+    return has_byte_shift and has_unpositioned_subtraction
+
+
+def extract(text):
+    tree = parse(text)
+    try:
+        outer = tree.body.body[0].values[0]
+        main = next(x.values[0] for x in outer.func.body.body
+                    if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.AnonymousFunction))
+        body = main.body.body
+        payload_at = next(i for i, x in enumerate(body) if isinstance(x, n.LocalAssign) and x.values
+                          and isinstance(x.values[0], n.Table) and len(x.values[0].fields) == 3
+                          and all(isinstance(f.value, n.String) and len(f.value.s) > 1000 for f in x.values[0].fields))
+        payloads = [f.value.s.decode('ascii') for f in body[payload_at].values[0].fields]
+        metadata = [table_numbers(x.values[0]) for x in body[payload_at + 1:payload_at + 6]]
+        alphabet = body[payload_at + 6].values[0].s.decode('ascii')
+        if len(alphabet) != 85 or len(set(alphabet)) != 85:
+            raise RecoveryError('Transport alphabet must contain 85 distinct characters')
+        transforms = [extract_pre(x.values[0].func) for x in body
+                      if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.Call)
+                      and isinstance(x.values[0].func, n.AnonymousFunction)]
+        if len(transforms) != 2:
+            raise RecoveryError('Expected two pre-permutation transforms')
+        env_at = next(i for i, x in enumerate(body) if isinstance(x, n.Do) and any(
+            isinstance(y, n.LocalFunction) and len(y.args) == 1 for y in walk(x))
+            and 'rawequal' in source(x))
+        integrity_seed = integer(body[env_at - 1].values[0])
+        env_fn = next(x for x in body[env_at].body.body if isinstance(x, n.LocalFunction))
+        integrity_mul = integer(env_fn.body.body[0].values[0].left.left.right)
+        stream_at = next(i for i in range(env_at, len(body)) if isinstance(body[i], n.Fornum))
+        stream = body[stream_at]
+        state = name(stream.body.body[0].targets[0])
+        stream_mul, stream_inc = affine(stream.body.body[0].values[0], state)
+        numeric_arg = integer(outer.args[3])
+        after = []
+        for x in body[stream_at + 1:]:
+            if isinstance(x, n.Fornum) and any(isinstance(y, n.Call) and source(y.func) == 'string.char' for y in walk(x)):
+                update = x.body.body[0]
+                variable = name(update.targets[0])
+                pos = body.index(x)
+                seed = integer(body[pos - 1].values[0])
+                mul, inc = affine(update.values[0], variable)
+                output = next(y for y in walk(x) if isinstance(y, n.Call) and source(y.func) == 'string.char')
+                expression = output.args[0]
+                if type(expression).__name__ != 'ModOp' or type(expression.left).__name__ != 'SubOp':
+                    raise RecoveryError('Unsupported post-transform byte expression')
+                position_expr = expression.left.right
+                after.append(PostTransform(seed, mul, inc, floor_divisor(x, variable),
+                                            position_expr, name(x.target)))
+                if len(after) == 4:
+                    after_end = pos
+                    break
+        signature_node = next(x for x in body[after_end:] if isinstance(x, n.LocalAssign) and x.values
+                              and type(x.values[0]).__name__ == 'EqToOp' and isinstance(x.values[0].right, n.String))
+        signature = signature_node.values[0].right.s
+        roll_at = after_end + 2
+        roll_seed = integer(body[roll_at].values[0])
+        roll_expected = integer(body[roll_at + 2].values[0].right)
+        interpreter = next(x.values[0] for x in reversed(body) if isinstance(x, n.Assign)
+                           and x.values and isinstance(x.values[0], n.AnonymousFunction))
+        dispatch = next(x for x in walk(interpreter) if isinstance(x, n.LocalFunction)
+                        and len(x.args) == 2 and x.body.body and isinstance(x.body.body[0], n.LocalAssign)
+                        and type(x.body.body[0].values[0]).__name__ == 'ModOp')
+        transform = dispatch.body.body[0].values[0]
+        add = integer(transform.left.right)
+        modulus = integer(transform.right)
+        selector = name(dispatch.body.body[0].targets[0])
+        handlers = {}
+        for x in walk(dispatch):
+            if isinstance(x, (n.If, n.ElseIf)) and type(x.test).__name__ == 'EqToOp' and name(x.test.left) == selector:
+                handlers[integer(x.test.right)] = x.body
+        # Identify the key-dependent string cipher by its fixed rolling multiplier.
+        constant_fn = next(x for x in body if isinstance(x, n.LocalFunction) and len(x.args) == 3
+                           and uses_fixed_multiplier(x, 65599))
+        constant_key = integer(body[body.index(constant_fn) - 1].values[0])
+        # Locate the opcode formula by its PC-square term, not randomized field names.
+        formula = next(x.values[0] for x in walk(interpreter) if isinstance(x, n.LocalAssign) and x.values
+                       and type(x.values[0]).__name__ == 'ModOp' and source(x.values[0]).count('% 11') == 2)
+        # Header and PC factor are literals adjacent to the signature-byte calls.
+        header = next(integer(x.left) for x in walk(formula) if type(x).__name__ == 'AddOp'
+                      and isinstance(x.left, n.Number) and isinstance(x.right, n.Call))
+        pc_mul = next(integer(x.right) for x in walk(formula) if type(x).__name__ == 'MultOp'
+                      and isinstance(x.left, n.Name) and isinstance(x.right, n.Number))
+        wrapper = Wrapper(hashlib.sha256(text.encode()).hexdigest(), payloads, alphabet, *metadata,
+                        transforms, integrity_seed, integrity_mul,
+                       stream_mul, stream_inc, numeric_arg % 256 + 1,
+                       after, signature, roll_seed, roll_expected, constant_key, add, modulus,
+                        header, pc_mul, dispatch, handlers, interpreter, body,
+                          genuine_variant(text))
+        return wrapper
+    except (AttributeError, IndexError, StopIteration, TypeError) as exc:
+        raise RecoveryError(f'Unsupported wrapper structure: {exc}') from exc

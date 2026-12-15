@@ -1,0 +1,273 @@
+# NexusServices Deobfuscator
+
+![Python](https://img.shields.io/badge/python-%3E%3D3.11-blue?logo=python&logoColor=white)
+![License](https://img.shields.io/badge/license-MIT-green)
+![Tests](https://img.shields.io/badge/tests-36%20passing-brightgreen)
+
+A static deobfuscator for Lua protected by **NexusServices** (obfuscating.lol), the stack-VM obfuscator used to lock down Roblox scripts. It never executes the protected script. It parses the wrapper, decodes the payload, and recovers the randomised VM's handler table. It then rebuilds the bytecode and decompiles it back to structured Lua you can actually read, edit, and search.
+
+No network. Python 3.11+.
+
+---
+
+## Demo
+
+**Input:** a 467 KB protected script. Three encoded payload copies, a randomised VM, and an environment fingerprint that picks which copy to run:
+
+```lua
+-- this was generated using NexusServices at https://obfuscating.lol
+return(function(aw,ax,az,ay,...)local aq={n=select("#",...),...}local eq,h h=function()
+local l=aw local q=ax local av=az local ci=ay local ew={"zzG^g[mm.e8aKt!!s|xkH!8y:ws...",
+-- 3 × 140 KB payload strings, 76 randomised VM handlers ...
+```
+
+**Running the deobfuscator:**
+
+```
+$ nexus-deobfuscator decompile "samples/sample 3.lua" -o fly.luau
+$ nexus-deobfuscator verify "samples/sample 3.lua"
+seed=1 dev_flag=true ok events=13738
+seed=1 dev_flag=false ok events=6
+seed=2 dev_flag=true ok events=13738
+seed=2 dev_flag=false ok events=6
+```
+
+**Recovered output:** readable Roblox Luau, 467 KB down to 24 KB:
+
+```lua
+game:GetService("StarterGui"):SetCore("SendNotification", {
+    Title = "FLY GUI V3",
+    Text = "BY XNEO",
+    Icon = "rbxthumb://type=Asset&id=5107182114&w=150&h=150"
+})
+Duration = 5
+frame.Active = true
+frame.Draggable = true
+textButton3.MouseButton1Down:connect(function()
+    if nowe ~= true then
+        nowe = true
+        for i4 = 1, speeds do
+            spawn(function()
+                local Heartbeat = game:GetService("RunService").Heartbeat
+                tpwalking = true
+                local Character2 = game.Players.LocalPlayer.Character
+                local v40 = Character2 and Character2:FindFirstChildWhichIsA("Humanoid")
+                while tpwalking and Heartbeat:Wait() and Character2 and v40 and v40.Parent do
+                    if v40.MoveDirection.Magnitude > 0 then
+                        Character2:TranslateBy(v40.MoveDirection)
+                    end
+                end
+            end)
+        end
+        -- ...
+```
+
+(`Duration = 5` outside the table is a bug in the original script, reproduced faithfully.)
+
+Full outputs for all three samples are in [`examples/`](examples).
+
+---
+
+## How It Works
+
+The deobfuscator runs a 7-stage static pipeline, with no interpreter and no guessing:
+
+```
+┌──────────────────────────────────┐
+│  NexusServices Protected Script  │
+└──────────────┬───────────────────┘
+               │
+               ▼
+┌──────────────────────────────────┐
+│  1. Wrapper Extraction           │ ➔ Parses the wrapper, pulls out the
+│                                  │   alphabet, seeds, keys and handlers
+└──────────────┬───────────────────┘
+               │
+               ▼
+┌──────────────────────────────────┐
+│  2. Fingerprint Resolution       │ ➔ Picks the genuine payload copy;
+│                                  │   the other two are decoys
+└──────────────┬───────────────────┘
+               │
+               ▼
+┌──────────────────────────────────┐
+│  3. Payload Decoding             │ ➔ base-85, Zstandard, byte transforms,
+│                                  │   permutation, checksum validation
+└──────────────┬───────────────────┘
+               │
+               ▼
+┌──────────────────────────────────┐
+│  4. Bytecode Recovery            │ ➔ Parses prototypes, classifies the
+│                                  │   randomised handlers, decodes opcodes
+└──────────────┬───────────────────┘
+               │
+               ▼
+┌──────────────────────────────────┐
+│  5. Control-Flow Structuring     │ ➔ Folds opaque predicates, builds
+│                                  │   dominators and loops, if/while/for
+└──────────────┬───────────────────┘
+               │
+               ▼
+┌──────────────────────────────────┐
+│  6. Expression Recovery          │ ➔ Symbolic stack execution, junk
+│                                  │   removal, locals, calls, closures
+└──────────────┬───────────────────┘
+               │
+               ▼
+┌──────────────────────────────────┐
+│  7. Naming & Cleanup             │ ➔ Readable names, no goto/continue,
+│                                  │   declaration merging, formatting
+└──────────────┬───────────────────┘
+               │
+               ▼
+┌──────────────────────────────────┐
+│   Clean Lua / Luau Source        │
+└──────────────────────────────────┘
+```
+
+1. **Wrapper Extraction** (`wrapper.py`): Parses the protected file into a Lua AST and pulls out everything the loader needs: the custom base-85 alphabet, per-copy seeds, lengths and checksums, permutation keys, the byte-transform chain, the string cipher key, and the VM dispatch table with all of its handlers. Nothing depends on the randomised variable names.
+
+2. **Fingerprint Resolution** (`variant.py`): The wrapper ships three payload copies, and all three decode cleanly and pass every checksum. Only one is genuine. The other two are decoys with string constants sabotaged one character at a time (`"Hvmanoid"`, `"RunSerwice"`, `" Instance"`). At load time the wrapper hashes 12 environment probes into an index. This stage evaluates that hash statically, so the decoder always picks the copy a real client would run.
+
+3. **Payload Decoding** (`decoder.py`, `container.py`): Runs base-85, Zstandard decompression, the arithmetic byte transforms, and the inverse permutation. It then parses the checked binary container: five checksummed sections per prototype, constants, nested prototypes, and per-instruction guards. It also handles the producer-compatibility numeric mode some builds need (signed 32-bit products with a truncating remainder).
+
+4. **Bytecode Recovery** (`handlers.py`, `disassembler.py`, `stack.py`): Classifies each randomised VM handler from its own code: operation, stack effect, operand mode, branch polarity, and method-call/multi-return flags. It then decodes the per-PC opcode formula and verifies that stack heights agree on every edge.
+
+5. **Control-Flow Structuring** (`flow.py`, `decompiler.py`): Folds the obfuscator's opaque predicates (`PUSH_TRUE; CJUMP`, constant arithmetic), builds basic blocks, dominators and natural loops, and uses post-dominators to place joins. The result is `if`/`elseif`/`else`, `while`, `repeat`, numeric and generic `for`, `break`, and short-circuit `and`/`or` with merged compound conditions.
+
+6. **Expression Recovery** (`decompiler.py`): Symbolically executes the stack VM to rebuild expressions and strips junk sequences (`PUSH_NIL; NOT; POP`, `NOT NOT`, triple `SWAP`). It recognises compiler idioms: multiple assignment, `obj:Method()` calls, and table constructors. VM scope cells are mapped to real lexically scoped `local`s, and closures become `local function` / `function a.b()`.
+
+7. **Naming & Cleanup** (`decompiler.py`, `tree.py`): Gives variables readable names from context: `GetService("Players")` gives `Players`, `Instance.new("Frame")` gives `frame`, `ipairs` loops give `i, v`, and cached builtins give `local type = type`. It also removes every `continue` by restructuring, merges declarations, checks that every variable resolves lexically, and pretty-prints with correct precedence.
+
+---
+
+## Verification
+
+The `verify` command runs two independent outputs in Lua 5.4, both against a recording proxy environment:
+
+- the **literal translation**, a near-mechanical rendering of every VM instruction, and
+- the **structured decompilation**.
+
+Every global read, index, assignment, call, comparison and arithmetic operation on game objects is logged, callbacks are invoked, and runs are bounded by an instruction budget. The two event logs must be identical across two random seeds, with the script's developer flag on and off. All three samples pass in every configuration.
+
+---
+
+## Quick Start
+
+**Requirements:** Python 3.11 or newer.
+
+```bash
+pip install -e .            # luaparser + zstandard
+pip install -e ".[verify]"  # adds lupa for the verify command
+
+# Deobfuscate to Roblox Luau
+nexus-deobfuscator decompile obfuscated.lua -o clean.luau
+
+# Plain Lua 5.2+ instead
+nexus-deobfuscator decompile obfuscated.lua --dialect lua -o clean.lua
+
+# Check the output behaves like the literal translation
+nexus-deobfuscator verify obfuscated.lua
+
+# Wrapper metadata, including which payload copy is genuine
+nexus-deobfuscator inspect obfuscated.lua
+
+# Bytecode listing with recovered handler names
+nexus-deobfuscator disassemble obfuscated.lua -o listing.txt
+```
+
+`python -m nexus_deobfuscator …` works the same way.
+
+---
+
+## CLI Reference
+
+| Command | Effect |
+|---|---|
+| `decompile` | Readable structured source (default: Luau) |
+| `verify` | Differential check of the readable output; exit code 1 on mismatch |
+| `inspect` | Wrapper metadata as JSON, without decoding |
+| `decode` | Write the raw decoded container bytes (`-o` required) |
+| `disassemble` | Bytecode listing with handler names (`--json`, `--include-handlers`) |
+| `ir` | Instruction-level control-flow graph as JSON |
+
+| Flag | Effect |
+|---|---|
+| `-o`, `--output <path>` | Write output here (never overwrites an existing file) |
+| `--dialect luau\|lua` | Roblox Luau (default) or Lua 5.2+ |
+| `--strict` | Fail instead of falling back when structuring is impossible |
+| `--low-level` | Literal per-instruction translation (`goto`-based, explicit VM scopes) |
+| `--fallback` | Annotated low-level instruction listing |
+| `--variant 0\|1\|2` | Force a payload copy (default: the genuine one from the fingerprint) |
+| `--salvage` | Continue past section checksum mismatches |
+| `--budget <n>` | Lua instruction budget per `verify` run |
+
+---
+
+## Library
+
+```python
+from pathlib import Path
+from nexus_deobfuscator.wrapper import extract
+from nexus_deobfuscator.decoder import decode
+from nexus_deobfuscator.container import parse_container
+from nexus_deobfuscator.decompiler import render_structured
+
+wrapper = extract(Path("obfuscated.lua").read_text(encoding="utf-8"))
+decoded = decode(wrapper, wrapper.genuine_variant)
+root = parse_container(decoded.data, wrapper)
+
+print(render_structured(root, wrapper, dialect="luau"))
+```
+
+---
+
+## Testing
+
+```bash
+pip install -e ".[test]"
+pytest
+```
+
+The suite has 36 tests. They cover all three payload copies of every sample, malformed varints, stack analysis, synthetic VM programs executed under real Lua, CLI round trips, fingerprint selection, and real-Lua differential runs of every sample. A full run takes a few minutes.
+
+---
+
+## Project Layout
+
+```
+nexus_deobfuscator/
+  cli.py            Command-line interface
+
+  wrapper.py        1. Wrapper extraction (alphabet, seeds, keys, handlers)
+  variant.py        2. Genuine payload copy selection (environment fingerprint)
+  decoder.py        3. Payload decoding (base-85, Zstandard, transforms)
+  container.py      3. Checked container and prototype parser
+  handlers.py       4. Handler classification, call-mode detection
+  stack.py          4. Stack-height dataflow
+  flow.py           5. Blocks, dominators, loops, opaque-predicate folding
+  decompiler.py     5-7. Structuring, expression recovery, naming, cleanup
+  tree.py           Lua AST and pretty printer
+
+  verifier.py       The verify command (real-Lua differential runs)
+  translator.py     Literal translation used as the verification reference
+  valueflow.py      Value-flow lowering for the literal translation
+  lifter.py         Straight-line lifting for the literal translation
+
+  disassembler.py   Text / JSON disassembly, low-level listing
+  ir.py             Control-flow graph JSON export
+  model.py          Instruction / Prototype data types
+  syntax.py         Lua parser helpers and constant evaluator
+  errors.py         Shared error type
+
+samples/            Protected scripts used by the tests
+examples/           Deobfuscated output for each sample
+docs/PLAN.md        Design notes and implementation status
+tests/              pytest suite
+```
+
+---
+
+## License
+
+MIT. See [LICENSE](LICENSE).
