@@ -3,5 +3,5 @@ samples/** -text
 *.py text eol=lf
 *.md text eol=lf
 *.toml text eol=lf
-examples/*.luau text eol=lf
+outputs/*.luau text eol=lf
 *.yml text eol=lf

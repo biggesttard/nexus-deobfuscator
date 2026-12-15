@@ -21,6 +21,6 @@ htmlcov/
 .DS_Store
 Thumbs.db
 
-# Local tool output (examples/ is intentionally tracked)
+# Local tool output (outputs/ is intentionally tracked)
 *.bin
 /recovered.*

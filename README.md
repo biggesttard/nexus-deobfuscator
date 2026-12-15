@@ -76,7 +76,7 @@ textButton3.MouseButton1Down:connect(function()
 
 (`Duration = 5` outside the table is a bug in the original script, reproduced faithfully.)
 
-Full outputs for all three samples are in [`examples/`](examples).
+Full outputs for all three samples are in [`outputs/`](outputs).
 
 ---
 
@@ -273,7 +273,7 @@ nexus_deobfuscator/
   errors.py         Shared error type
 
 samples/            Protected scripts used by the tests
-examples/           Deobfuscated output for each sample
+outputs/            Deobfuscated output for each sample
 tests/              pytest suite
 .github/workflows/  CI (runs the full test suite)
 ```
