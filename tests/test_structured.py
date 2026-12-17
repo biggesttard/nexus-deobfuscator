@@ -82,7 +82,7 @@ def test_structured_output_matches_literal_translation_at_runtime(filename):
     wrapper, root = _recover(filename)
     candidate = render_structured(root, wrapper, dialect='lua')
 
-    reports = differential_check(reference, candidate, seeds=(1,))
+    reports = differential_check(reference, candidate, seeds=(1,), packed_reference=True)
     assert reports
     for key, report in reports:
         assert report.ok, (key, report.mismatch)
@@ -207,7 +207,9 @@ def test_decompile_and_verify_cli(tmp_path, capsys):
     pytest.importorskip('lupa')
     assert main(['verify', source, '-o', str(report_path)]) == 0
     lines = report_path.read_text(encoding='utf-8').splitlines()
-    assert len(lines) == 4 and all(' ok ' in line for line in lines)
+    assert len(lines) == 4
+    assert sum('dev_flag=true ok ' in line for line in lines) == 2
+    assert sum('dev_flag=false prefix-match ' in line for line in lines) == 2
 
 
 def test_literal_consumed_by_folded_branch_is_skipped():

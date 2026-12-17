@@ -90,8 +90,11 @@ def _verify(args, root, wrapper):
     _, _, fresh = _recover(args.input, args.variant, salvage=args.salvage)
     candidate = render_structured(fresh, wrapper, dialect='lua')
     lines, failed = [], False
-    for (seed, dev_flag), report in differential_check(reference, candidate, budget=args.budget):
+    reports = differential_check(reference, candidate, budget=args.budget, packed_reference=True)
+    for (seed, dev_flag), report in reports:
         status = 'ok' if report.ok else 'MISMATCH'
+        if report.ok and report.reference_exhausted:
+            status = 'prefix-match (reference budget exhausted)'
         failed |= not report.ok
         lines.append(f'seed={seed} dev_flag={str(dev_flag).lower()} {status} '
                      f'events={report.compared_events}'

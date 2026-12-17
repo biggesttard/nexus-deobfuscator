@@ -18,7 +18,7 @@ from dataclasses import dataclass
 from .errors import RecoveryError
 
 _HARNESS = r'''
-return function(source, budget, seed, dev_flag)
+return function(source, budget, seed, dev_flag, packed)
     local log = {}
     local names = setmetatable({}, {__mode = "k"})
     local shadows = setmetatable({}, {__mode = "k"})
@@ -58,12 +58,13 @@ return function(source, budget, seed, dev_flag)
         if kind == "table" then
             if names[value] then return "<" .. names[value] .. ">" end
             local count = 0
-            for _ in pairs(value) do count = count + 1 end
+            for _ in next, value do count = count + 1 end
             return "table#" .. count
         end
         if kind == "number" then
             if value ~= value then return "nan" end
-            return string.format("%.10g", value)
+            if math.type(value) == "integer" then return tostring(value) end
+            return string.format("%.17g", value)
         end
         return kind == "function" and "function" or tostring(value)
     end
@@ -155,14 +156,27 @@ return function(source, budget, seed, dev_flag)
             error("budget", 0)
         end
     end, "", 1000)
-    local ok, result = coroutine.resume(thread)
+    local results = table.pack(coroutine.resume(thread))
+    local ok, result = results[1], results[2]
     if ok and coroutine.status(thread) ~= "dead" then
         ok, result = false, "program yielded"
     end
     if not exhausted then
-        log[#log + 1] = "END " .. tostring(ok) .. " " .. (ok and "" or normalize(result))
+        if ok then
+            -- The literal translator returns a single pack, including trailing nils.
+            local values, first = results, 2
+            if packed then values, first = result, 1 end
+            local parts = {"END true"}
+            for i = first, values.n do
+                parts[#parts + 1] = describe(values[i])
+            end
+            log[#log + 1] = table.concat(parts, " ")
+        else
+            log[#log + 1] = "END false " .. normalize(result)
+        end
     end
-    return table.concat(log, "\n")
+    -- Keep event boundaries even if a string contains a newline and "BUDGET".
+    return log
 end
 '''
 
@@ -189,19 +203,20 @@ def _runtime():
             import lupa as lua
         except ImportError as exc:
             raise RecoveryError('differential validation requires the "lupa" package') from exc
-    return lua.LuaRuntime(unpack_returned_tuples=True)
+    return lua.LuaRuntime(unpack_returned_tuples=True, encoding=None)
 
 
-def run_logged(source, *, budget=2_000_000, seed=1, dev_flag=True):
+def run_logged(source, *, budget=2_000_000, seed=1, dev_flag=True, packed=False):
+    if budget < 1000:
+        raise RecoveryError('Lua instruction budget must be at least 1000')
     runtime = _runtime()
     harness = runtime.execute(_HARNESS)
-    result = harness(source, budget // 1000, seed, dev_flag)
+    result = harness(source.encode('utf-8'), budget // 1000, seed, dev_flag, packed)
     if isinstance(result, tuple):
-        log, error = result
-        if log is None:
-            raise RecoveryError(f'Lua could not load the program: {error}')
-        return log.split('\n')
-    return result.split('\n')
+        _, error = result
+        error = error.decode('utf-8', 'backslashreplace')
+        raise RecoveryError(f'Lua could not load the program: {error}')
+    return [result[i].decode('utf-8', 'surrogateescape') for i in range(1, len(result) + 1)]
 
 
 def compare_logs(reference, candidate):
@@ -216,21 +231,24 @@ def compare_logs(reference, candidate):
             mismatch = f'event {index}: reference {ref[index]!r} != structured {cand[index]!r}'
             break
     if mismatch is None:
-        if not ref_exhausted and not cand_exhausted and len(ref) != len(cand):
+        if ref_exhausted and not limit:
+            mismatch = 'instruction budget exhausted before any events could be compared'
+        elif not ref_exhausted and not cand_exhausted and len(ref) != len(cand):
             mismatch = f'event counts differ: reference {len(ref)} vs structured {len(cand)}'
         elif not ref_exhausted and cand_exhausted:
             mismatch = 'structured program exhausted its budget before the reference finished'
-        elif ref_exhausted and not cand_exhausted and len(cand) < len(ref):
-            mismatch = 'structured program finished before reproducing the reference events'
+        elif ref_exhausted and len(cand) < len(ref):
+            mismatch = 'structured program did not reproduce all recorded reference events'
     return DifferentialReport(len(ref), len(cand), limit, ref_exhausted, cand_exhausted, mismatch)
 
 
 def differential_check(reference_source, candidate_source, *, budget=2_000_000, seeds=(1, 2),
-                       dev_flags=(True, False)):
+                       dev_flags=(True, False), packed_reference=False):
     reports = []
     for seed in seeds:
         for dev_flag in dev_flags:
-            reference = run_logged(reference_source, budget=budget, seed=seed, dev_flag=dev_flag)
+            reference = run_logged(reference_source, budget=budget, seed=seed, dev_flag=dev_flag,
+                                   packed=packed_reference)
             candidate = run_logged(candidate_source, budget=budget, seed=seed, dev_flag=dev_flag)
             reports.append(((seed, dev_flag), compare_logs(reference, candidate)))
     return reports
