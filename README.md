@@ -253,6 +253,12 @@ pytest
 
 GitHub Actions runs the suite on pushes to `main` and on pull requests. Tests cover all six copies of the v4.3 sample, its exact structured output, all three copies of each earlier sample, malformed varints, stack analysis, synthetic VM programs executed under real Lua, CLI round trips, fingerprint selection, and differential runs of the three original samples in Lua. A full run takes a few minutes.
 
+### Large v4.3 files
+
+The parser keeps large, unescaped payload strings outside the Lua lexer. The decoder validates the selected payload once and reuses the parsed container. Handler analysis runs once per selector for each binding pass.
+
+Run `python -m pytest -q tests/test_large.py` to check a generated 12 MB wrapper, 10,000 extra statements, arithmetic near signed integer boundaries, and fallback behavior. The tests derive these inputs from the v4.3 sample and do not execute the generated code.
+
 ---
 
 ## Project Layout
@@ -291,6 +297,8 @@ tests/              pytest suite
 ---
 
 ## Limitations
+
+- **Size limits apply to individual payloads.** The wrapper can exceed 16 MiB because it stores multiple copies. Each decoded transport payload and its decompressed data are limited to 16 MiB. The container reader also limits the program to 3 million instructions, 100,000 prototypes and 100 levels of child nesting. Available memory and expression depth can impose lower limits.
 
 - **Names, comments and formatting are gone.** The obfuscator erases them, so variables get generated names (`v12`, `arg2`) unless context gives a better one, such as `GetService("Players")` → `Players`.
 - **Irreducible control flow is not structured.** If a function can't be expressed with `if`/`while`/`for`, `decompile` falls back to the literal translation for that output and prints a note on stderr. Pass `--strict` to make that an error instead.

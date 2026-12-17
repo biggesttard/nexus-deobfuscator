@@ -98,20 +98,35 @@ def parse(text):
     try:
         return ast.parse(text)
     except Exception as exc:
-        raise RecoveryError(f'Lua parse failed: {exc}') from exc
+        raise RecoveryError(f'Lua parse failed: {str(exc)[:500]}') from exc
 
 
 # Match literals and comments first so encoded data stays byte-identical.
 _LUA_TOKENS = re.compile(
-    r"""(?:--)?\[(=*)\[.*?\]\1\]|--[^\r\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"""
+    r"""(?:--)?\[(=*)\[.*?\]\1\]|--[^\r\n]*|"(?:\\.|[^"\\]++)*"|'(?:\\.|[^'\\]++)*'"""
     r'|(?P<typed>local\s+\w+)\s*:\s*number(?=\s*=)|[a-zA-Z_]\w*|(?P<number>0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)',
     re.S,
 )
 
 
-def normalize_luau(text):
+def normalize_luau(text, *, literals=None):
     """Normalize Luau integers and typed numeric locals outside strings and comments."""
+    # Keep large, unescaped ASCII strings out of ANTLR's per-character token
+    # buffers. The caller restores them by raw spelling, never decoded value.
+    prefix = '__nexus_literal_'
+    if literals is not None:
+        while prefix in text:
+            prefix += '_'
+
     def replace(match):
+        if (literals is not None and match.end() - match.start() > 1002
+                and text[match.start()] in ('"', "'")):
+            raw = text[match.start() + 1:match.end() - 1]
+            if raw.isascii() and '\\' not in raw and '\n' not in raw and '\r' not in raw:
+                key = prefix + str(len(literals))
+                literals[key] = raw
+                return '"' + key + '"'
+
         if match['typed']:
             return match['typed']
         if not match['number']:
@@ -121,4 +136,7 @@ def normalize_luau(text):
             return str(int(token, 0))
         return token
 
-    return _LUA_TOKENS.sub(replace, text)
+    try:
+        return _LUA_TOKENS.sub(replace, text)
+    except ValueError as exc:
+        raise RecoveryError('Invalid Luau integer literal') from exc

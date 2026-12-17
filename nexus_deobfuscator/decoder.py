@@ -37,6 +37,8 @@ class Decoded:
 def base85(text, alphabet):
     if len(text) % 5:
         raise RecoveryError('Base85 payload length is not a multiple of five')
+    if len(text) > ((MAX_PAYLOAD + 7) // 4) * 5:
+        raise RecoveryError('Base85 payload exceeds 16 MiB decoded limit')
     lookup = {ch: index for index, ch in enumerate(alphabet)}
     result = bytearray()
     for offset in range(0, len(text), 5):
@@ -58,6 +60,11 @@ def base85(text, alphabet):
 
 
 def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
+    return decode_with_root(wrapper, variant, numeric_mode=numeric_mode)[0]
+
+
+def decode_with_root(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
+    """Return the decoded payload and any strictly validated tree from mode selection."""
     if variant not in range(len(wrapper.payloads)):
         raise RecoveryError(f"Payload variant must be between 0 and {len(wrapper.payloads) - 1}")
     if numeric_mode not in {'auto', 'lua', 'signed32-generator'}:
@@ -81,7 +88,7 @@ def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
         stage('zstandard', blob)
     for index, transform in enumerate(wrapper.before):
         blob = stage(f'pre_{index}', transform.apply(blob))
-    if len(blob) != wrapper.lengths[variant]:
+    if not blob or len(blob) != wrapper.lengths[variant]:
         raise RecoveryError('Decoded payload length does not match wrapper metadata')
     mul = wrapper.permutation_multipliers[variant]
     add = wrapper.permutation_addends[variant]
@@ -107,10 +114,11 @@ def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
         stages = {}
         for layer, transform in enumerate(wrapper.after):
             state = transform.seed
+            position_at = transform.position_function(mode)
             output = bytearray(len(current))
             for index, value in enumerate(current):
                 state = (state * transform.multiplier + transform.increment) % U32
-                position = transform.position(index, mode)
+                position = position_at(index)
                 output[index] = (value - state // transform.divisor % 256 - position) % 256
             current = bytes(output)
             stages[f'post_{layer}'] = {'length': len(current),
@@ -119,17 +127,18 @@ def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
 
     result.numeric_mode = 'lua' if numeric_mode == 'auto' else numeric_mode
     blob, stages = postprocess(result.numeric_mode)
+    root = None
     if numeric_mode == 'auto':
         # A producer-compatibility candidate is accepted only after full validation,
         # never on a signature, rolling diagnostic, or salvaged child alone.
         from .container import parse_container
         try:
-            parse_container(blob, wrapper)
+            root = parse_container(blob, wrapper)
         except RecoveryError as original_error:
             candidate, candidate_stages = postprocess('signed32-generator')
             if candidate != blob:
                 try:
-                    parse_container(candidate, wrapper)
+                    root = parse_container(candidate, wrapper)
                 except RecoveryError:
                     pass
                 else:
@@ -149,4 +158,4 @@ def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
     # This is an unused diagnostic Boolean in these wrappers, not their integrity gate.
     result.rolling_matches = rolling == wrapper.rolling_expected
     result.data = blob
-    return result
+    return result, root

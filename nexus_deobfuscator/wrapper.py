@@ -55,6 +55,29 @@ class PostTransform:
     position_expression: object = field(repr=False)
     position_index: str
 
+    def position_function(self, mode):
+        """Specialize only the exact linear and quadratic forms found in loaders."""
+        def index(node):
+            return (isinstance(node, n.SubOp) and name(node.left) == self.position_index
+                    and isinstance(node.right, n.Number) and node.right.n == 1)
+
+        expr = self.position_expression
+        if isinstance(expr, n.ModOp) and isinstance(expr.right, n.Number):
+            modulus = expr.right.n
+            term = expr.left
+            if isinstance(modulus, int) and modulus > 0:
+                if index(term):
+                    return lambda i: i % modulus
+                if isinstance(term, n.MultOp) and index(term.left) and index(term.right):
+                    if mode != 'signed32-generator':
+                        return lambda i: i * i % modulus
+
+                    def signed_square(i):
+                        product = (i * i + 2**31) % U32 - 2**31
+                        return product % modulus if product >= 0 else -((-product) % modulus)
+                    return signed_square
+        return lambda i: self.position(i, mode)
+
     def position(self, zero_based_index, numeric_mode='lua'):
         return integer(self.position_expression, {self.position_index: zero_based_index + 1},
                        numeric_mode=numeric_mode)
@@ -177,8 +200,14 @@ def uses_fixed_multiplier(function, multiplier):
 
 
 def extract(text):
-    normalized = normalize_luau(text)
+    literals = {}
+    normalized = normalize_luau(text, literals=literals)
     tree = parse(normalized)
+    if literals:
+        for node in walk(tree):
+            if isinstance(node, n.String) and node.raw in literals:
+                node.raw = literals[node.raw]
+                node.s = node.raw.encode('ascii')
     try:
         outer = tree.body.body[0].values[0]
         loader = outer.func
@@ -191,7 +220,8 @@ def extract(text):
         payload_at = next(i for i, x in enumerate(body) if isinstance(x, n.LocalAssign) and x.values
                           and isinstance(x.values[0], n.Table) and len(x.values[0].fields) > 0
                           and all(isinstance(f.value, n.String) and len(f.value.s) > 1000 for f in x.values[0].fields))
-        payloads = [f.value.s.decode('ascii') for f in body[payload_at].values[0].fields]
+        payloads = [f.value.raw if f.value.raw.isascii() and '\\' not in f.value.raw
+                    else f.value.s.decode('ascii') for f in body[payload_at].values[0].fields]
         metadata = [table_numbers(x.values[0]) for x in body[payload_at + 1:payload_at + 6]]
         if any(len(row) != len(payloads) for row in metadata):
             raise RecoveryError("Payload metadata length mismatch")

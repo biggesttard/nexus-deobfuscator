@@ -20,7 +20,7 @@ from pathlib import Path
 
 from . import __version__
 from .container import parse_container
-from .decoder import decode
+from .decoder import decode_with_root
 from .disassembler import disassemble, disassemble_json, low_level_fallback
 from .errors import RecoveryError
 from .wrapper import extract
@@ -77,8 +77,9 @@ def _variant(wrapper, requested):
 
 def _recover(path, variant, *, salvage=False):
     wrapper = extract(_source(path))
-    decoded = decode(wrapper, _variant(wrapper, variant))
-    root = parse_container(decoded.data, wrapper, strict_checksums=not salvage)
+    decoded, root = decode_with_root(wrapper, _variant(wrapper, variant))
+    if root is None:
+        root = parse_container(decoded.data, wrapper, strict_checksums=not salvage)
     return wrapper, decoded, root
 
 
@@ -175,11 +176,11 @@ def main(argv=None):
         if args.command == 'decode':
             wrapper = extract(_source(args.input))
             args.variant = _variant(wrapper, args.variant)
-            decoded = decode(wrapper, args.variant)
-            root = None
+            decoded, root = decode_with_root(wrapper, args.variant)
             validation_error = None
             try:
-                root = parse_container(decoded.data, wrapper)
+                if root is None:
+                    root = parse_container(decoded.data, wrapper)
             except RecoveryError as exc:
                 validation_error = exc
                 if args.strict_container:
@@ -206,7 +207,7 @@ def main(argv=None):
             else:
                 try:
                     content = render_structured(root, wrapper, dialect=args.dialect)
-                except RecoveryError as exc:
+                except (RecoveryError, RecursionError) as exc:
                     if args.strict:
                         raise
                     print(f'nexus-deobfuscator: structured recovery failed ({exc}); '
@@ -219,6 +220,9 @@ def main(argv=None):
             content = json.dumps(program_ir(root), indent=2, ensure_ascii=False) + '\n'
         _output(args.output, content)
         return 0
+    except RecursionError:
+        print('nexus-deobfuscator: input nesting exceeds the supported depth', file=sys.stderr)
+        return 2
     except RecoveryError as exc:
         print(f'nexus-deobfuscator: {exc}', file=sys.stderr)
         return 2

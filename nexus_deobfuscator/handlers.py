@@ -552,6 +552,8 @@ def bind_handlers(root, wrapper):
     """Attach a per-wrapper dispatch selector and conservative operation label."""
     helpers = _derive_helpers(wrapper)
     call_variant = call_modes(wrapper)
+    # Handler bodies are shared. Operand-specific stack effects are applied below.
+    by_selector = {}
     missing = set()
     for prototype in root.walk():
         for instruction in prototype.instructions:
@@ -561,7 +563,9 @@ def bind_handlers(root, wrapper):
             if body is None:
                 missing.add(selector)
             else:
-                semantics = analyze_handler(body, helpers)
+                if selector not in by_selector:
+                    by_selector[selector] = analyze_handler(body, helpers)
+                semantics = by_selector[selector]
                 instruction.operation = semantics.operation
                 instruction.operand_mode = semantics.operand_mode
                 instruction.stack_pop = semantics.stack_pop
