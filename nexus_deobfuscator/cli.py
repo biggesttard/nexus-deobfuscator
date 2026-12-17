@@ -110,7 +110,7 @@ def _parser():
 
     decode_parser = sub.add_parser('decode', help='decode one variant and save container bytes')
     decode_parser.add_argument('input', type=Path)
-    decode_parser.add_argument('--variant', type=int, choices=range(3), default=None,
+    decode_parser.add_argument('--variant', type=int, default=None,
                                help='payload copy to decode (default: the genuine one)')
     decode_parser.add_argument('-o', '--output', type=Path, required=True)
     decode_parser.add_argument('--strict-container', action='store_true',
@@ -122,7 +122,7 @@ def _parser():
                                ('ir', 'build an instruction-level CFG JSON report')]:
         item = sub.add_parser(command, help=help_text)
         item.add_argument('input', type=Path)
-        item.add_argument('--variant', type=int, choices=range(3), default=None,
+        item.add_argument('--variant', type=int, default=None,
                           help='payload copy to decode (default: the genuine one; others are decoys)')
         item.add_argument('-o', '--output', type=Path)
         item.add_argument('--salvage', action='store_true',

@@ -30,7 +30,7 @@ from .tree import (
     ForIn, ForNum, ForValues, Function, Global, GlobalTarget, If, Index, IndexTarget,
     IterState, KEYWORDS, Lit, LocalDecl, Pack, PackItem, Printer, Ref, Repeat, Return,
     ScopeDecl, Table, Un, Var, VarRef, VarTarget, Vararg, While, is_identifier, iter_stmts,
-    negate, stmt_vars, stmt_vars_ordered, target_read, terminates,
+    negate, simplify_not, stmt_vars, stmt_vars_ordered, target_read, terminates,
 )
 from .handlers import bind_handlers, call_modes
 
@@ -1649,9 +1649,32 @@ _BUILTINS = {
 
 
 def _hint_from(value):
-    if value is None or value.bound is not None and False:
+    if value is None:
         return None
+    if isinstance(value, VarRef) and 'i' in value.var.hints:
+        return 'position'
+    if isinstance(value, First):
+        return _hint_from(value.inner)
+    if isinstance(value, Bin) and value.op in ('and', 'or'):
+        return _hint_from(value.right) if value.op == 'and' else _hint_from(value.left)
     if isinstance(value, Call):
+        if isinstance(value.func, VarRef) and 'random' in value.func.var.hints and len(value.args) == 1:
+            return 'randomIndex'
+        if value.method in ('connect', 'Connect', 'Once'):
+            return 'connection'
+        if _callee(value) == b'getgenv':
+            return 'environment'
+        if _callee(value) == b'rawget' and len(value.args) == 2:
+            return _literal_string(value.args[1])
+        if isinstance(value.func, VarRef) and 'shuffleCopy' in value.func.var.hints:
+            return 'shuffledItems'
+        if isinstance(value.func, Index) and _literal_string(value.func.key) == 'new' and isinstance(value.func.obj, Global):
+            if value.func.obj.name != b'Instance' and isinstance(value.func.obj.name, bytes):
+                kind = value.func.obj.name.decode('latin-1')
+                return kind[:1].lower() + kind[1:]
+        if value.method in ('GetService', 'FindService'):
+            if value.args and not isinstance(value.args[0], Lit):
+                return 'service'
         if value.method in {'GetService', 'FindService', 'WaitForChild', 'FindFirstChild',
                             'FindFirstChildOfClass', 'FindFirstChildWhichIsA'} and value.args:
             argument = value.args[0]
@@ -1705,7 +1728,144 @@ def _find_global_aliases(functions):
             var.alias = text
 
 
+def _callee(call):
+    if isinstance(call.func, Global):
+        return call.func.name
+    if isinstance(call.func, VarRef) and call.func.var.alias:
+        return call.func.var.alias.encode('latin-1')
+
+
+def _literal_string(expr):
+    if isinstance(expr, Lit) and isinstance(expr.value, bytes):
+        return expr.value.decode('latin-1')
+
+
+def _function_hints(closure, var):
+    """Recognize common function shapes without relying on VM identifiers."""
+    function = closure.function
+    params = function.params
+    body = [s for s in function.body if not isinstance(s, ScopeDecl)]
+    if not body:
+        return
+    last = body[-1]
+    if len(body) == 1 and isinstance(last, If) and len(params) == 2 and not last.orelse:
+        cond = simplify_not(last.cond, True)
+        if (isinstance(cond, Un) and cond.op == 'not' and isinstance(cond.operand, VarRef)
+                and cond.operand.var is params[0] and any(isinstance(s, CallStmt) for s in last.then)):
+            var.hints.append('checkCondition')
+            params[0].hints.append('condition')
+            params[1].hints.append('code')
+    if (isinstance(last, While) and last.cond is None and len(params) == 1
+            and any(isinstance(s, If) and any(isinstance(t, Return) for t in s.then) for s in body)):
+        var.hints.append('handleFailure')
+        params[0].hints.append('failureCode')
+    if isinstance(last, Return) and len(last.values) == 1:
+        result = last.values[0]
+        if isinstance(result, Bin) and result.op == '..':
+            var.hints.append('formatMessage')
+            if len(params) == 1:
+                params[0].hints.append('text')
+        if isinstance(result, VarRef) and len(params) == 1:
+            for loop in body:
+                if isinstance(loop, ForNum) and any(
+                    isinstance(s, Assign) and len(s.targets) == 2 and
+                    all(isinstance(t, IndexTarget) and isinstance(t.obj, VarRef)
+                        and t.obj.var is result.var for t in s.targets)
+                    for s in loop.body
+                ):
+                    var.hints.append('shuffleCopy')
+                    params[0].hints.append('items')
+                    result.var.hints.append('shuffled')
+
+
+def _context_hints(functions):
+    """Infer names from uses, including protected calls and object properties."""
+    widgets = {}
+    for function in functions:
+        for stmt in iter_stmts(function.body):
+            _usage_hints(stmt)
+            if not isinstance(stmt, (Assign, LocalDecl)) or not stmt.values:
+                continue
+            target, value = stmt.targets[0], stmt.values[0]
+            if isinstance(target, IndexTarget) and isinstance(target.obj, VarRef):
+                owner = target.obj.var
+                if (_literal_string(target.key) in ('velocity', 'Velocity') and isinstance(value, Bin)
+                        and value.op == '*' and isinstance(value.right, VarRef)):
+                    value.right.var.hints.append('speed')
+                if isinstance(value, Closure):
+                    owner.hints.append('methods')
+                label = _literal_string(value)
+                if owner in widgets and _literal_string(target.key) == 'Name' and label and is_identifier(label):
+                    owner.hints.insert(0, label[:1].lower() + label[1:] + widgets[owner])
+                continue
+            if not isinstance(target, VarTarget):
+                continue
+            var = target.var
+            if isinstance(value, Closure):
+                _function_hints(value, var)
+            if isinstance(value, Call):
+                if _callee(value) in (b'pcall', b'xpcall'):
+                    var.hints.append('success')
+                    if len(stmt.targets) > 1 and isinstance(stmt.targets[1], VarTarget):
+                        result = 'result'
+                        if value.args and isinstance(value.args[0], Closure):
+                            body = value.args[0].function.body
+                            if body and isinstance(body[-1], Return) and body[-1].values:
+                                result = _hint_from(body[-1].values[0]) or result
+                        stmt.targets[1].var.hints.append(result)
+                if isinstance(value.func, Index) and _literal_string(value.func.key) == 'new':
+                    kind = _literal_string(value.args[0]) if value.args else None
+                    if kind in ('TextButton', 'ImageButton', 'TextLabel', 'ScreenGui', 'Frame'):
+                        widgets[var] = {'TextButton': 'Button', 'ImageButton': 'Button',
+                                        'TextLabel': 'Label', 'ScreenGui': 'Gui'}.get(kind, kind)
+            if isinstance(value, Table) and len(value.fields) == 4 and {
+                    _literal_string(field[1]) for field in value.fields if field[0] == 'key'
+            } == {'f', 'b', 'l', 'r'}:
+                copied = all(isinstance(field[-1], Index) for field in value.fields)
+                var.hints.insert(0 if copied else len(var.hints), 'previousDirections' if copied else 'directions')
+            if isinstance(value, Table) and value.fields and all(
+                    isinstance(field[-1], Table) for field in value.fields):
+                var.hints.append('rows')
+            if isinstance(value, Index) and isinstance(value.obj, VarRef) and isinstance(value.key, VarRef):
+                var.hints.append('item')
+            if isinstance(value, Bin) and value.op == '+' and isinstance(value.left, VarRef) \
+                    and value.left.var is var and isinstance(value.right, Lit) and value.right.value == 1:
+                var.hints.append('count')
+            if isinstance(value, Bin) and value.op == '%' and any(
+                    isinstance(n, VarRef) and n.var is var for n in value.left.walk()):
+                var.hints.append('state')
+
+
+def _usage_hints(stmt):
+    # A direct clamp reveals the role of the upper bound.
+    if isinstance(stmt, If) and not stmt.orelse:
+        cond = simplify_not(stmt.cond, True)
+        if (isinstance(cond, Bin) and cond.op == '>' and isinstance(cond.left, VarRef)
+                and isinstance(cond.right, VarRef)):
+            for step in stmt.then:
+                if (isinstance(step, Assign) and len(step.targets) == len(step.values) == 1
+                        and isinstance(step.targets[0], VarTarget) and step.targets[0].var is cond.left.var
+                        and isinstance(step.values[0], VarRef) and step.values[0].var is cond.right.var):
+                    cond.right.var.hints.append('upperLimit')
+    for expr in stmt.exprs():
+        for node in expr.walk():
+            if isinstance(node, Bin) and node.op == '==' and isinstance(node.right, VarRef):
+                if isinstance(node.left, Call) and _callee(node.left) in (b'type', b'typeof'):
+                    node.right.var.hints.append('expectedType')
+            if not isinstance(node, Call):
+                continue
+            if node.method in ('GetService', 'FindService') and node.args and isinstance(node.args[0], VarRef):
+                node.args[0].var.hints.append('serviceName')
+            if isinstance(node.func, Index) and isinstance(node.func.key, VarRef):
+                node.func.key.var.hints.append('methodName')
+                if (len(node.args) == 2 and isinstance(node.args[1], VarRef)
+                        and isinstance(node.args[0], VarRef) and isinstance(node.func.obj, VarRef)
+                        and node.args[0].var is node.func.obj.var):
+                    node.args[1].var.hints.append('argument')
+
+
 def _collect_hints(functions):
+    _context_hints(functions)
     for function in functions:
         for stmt in iter_stmts(function.body):
             if isinstance(stmt, (Assign, LocalDecl)):
@@ -1726,11 +1886,11 @@ def _collect_hints(functions):
                         func.var.alias.encode('latin-1')
                         if isinstance(func, VarRef) and func.var.alias else None)
                     if called == b'ipairs':
-                        names = ['i', 'v']
+                        names = ['index', 'item']
                     elif called == b'pairs':
-                        names = ['k', 'v']
+                        names = ['key', 'value']
                 if names is None:
-                    names = ['k', 'v']
+                    names = ['key', 'value']
                 for var, name in zip(stmt.targets, names):
                     var.hints.append(name)
             if isinstance(stmt, ForNum):
@@ -1916,5 +2076,4 @@ def decompile_program(root, wrapper, *, dialect='luau'):
 
 def render_structured(root, wrapper, *, dialect='luau'):
     body = decompile_program(root, wrapper, dialect=dialect)
-    header = ['-- oh my days deobfuscated this obfuscator with this special deobfuscator so insane']
-    return header[0] + '\n' + body
+    return "-- Decompiled with NexusServices Deobfuscator\n\n" + body

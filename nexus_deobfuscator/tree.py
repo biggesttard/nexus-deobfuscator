@@ -638,7 +638,11 @@ class Printer:
         else:
             left = self.expr(expr.left, indent, own)
             right = self.expr(expr.right, indent, own + 1)
-        return self._wrap(f'{left} {op} {right}', own, precedence)
+        separator = ' '
+        if (len(left.rsplit('\n', 1)[-1]) + len(right.split('\n', 1)[0]) + 4 * indent > 100
+                and op in ('+', '-', 'and', 'or', '..')):
+            separator = '\n' + '    ' * (indent + 1)
+        return self._wrap(f'{left} {op}{separator}{right}', own, precedence)
 
     def _unary(self, expr, indent, precedence):
         simplified = simplify_not(expr)
@@ -762,8 +766,25 @@ class Printer:
         return self.expr(Index(target.obj, target.key), indent)
 
     def block(self, stmts, indent, loop_label=None):
+        previous = None
         for stmt in stmts:
+            start = len(self.lines)
             self.statement(stmt, indent, loop_label)
+            if len(self.lines) == start:
+                continue
+            # Space declarations and callbacks by statement boundaries only.
+            section = isinstance(stmt, (LocalDecl, Assign, CallStmt)) and any(
+                isinstance(node, Closure) for expr in stmt.exprs() for node in expr.walk())
+            group = None
+            if isinstance(stmt, Assign) and len(stmt.targets) == 1:
+                target = stmt.targets[0]
+                if isinstance(target, IndexTarget) and isinstance(target.obj, VarRef):
+                    group = target.obj.var
+            if previous is not None:
+                was_section, last_group = previous
+                if section or was_section or (indent == 0 and group is not last_group):
+                    self.lines.insert(start, '')
+            previous = section, group
 
     def statement(self, stmt, indent, loop_label=None):
         if isinstance(stmt, ScopeDecl):
@@ -781,7 +802,11 @@ class Printer:
                     self.expr(value, indent, define=True) for value in stmt.values))
             elif stmt.values:
                 values = self.expr_list(stmt.values, indent, len(stmt.targets) > len(stmt.values))
-                self.emit(indent, f'local {names} = {values}')
+                if len(names) + len(values) + 9 > 100 and len(stmt.targets) > 1 and '\n' not in values:
+                    self.emit(indent, f'local {names} =')
+                    self.emit(indent + 1, values)
+                else:
+                    self.emit(indent, f'local {names} = {values}')
             else:
                 self.emit(indent, f'local {names}')
         elif isinstance(stmt, Assign):

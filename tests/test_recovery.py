@@ -227,7 +227,7 @@ def test_inspect_and_decompile_cli_make_distinct_artifacts(tmp_path):
     listing = listing_path.read_text(encoding='utf-8')
     assert inspection['format'] == 'nexus-wrapper-inspection-v1'
     assert 'Handler labels are structural classifications' in inspection['notes'][1]
-    assert translated.startswith('-- oh my days deobfuscated this obfuscator')
+    assert translated.startswith('-- Decompiled with NexusServices Deobfuscator')
     parse(translated)
     literal_path = tmp_path / 'literal.lua'
     assert main(['decompile', source, '--low-level', '-o', str(literal_path)]) == 0

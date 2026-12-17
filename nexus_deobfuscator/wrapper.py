@@ -4,7 +4,7 @@ Parses a NexusServices-protected script into a Lua AST and pulls out every
 build-specific parameter the loader uses, located by code shape rather than by
 the randomised variable names:
 
-  * the three encoded payload strings and the custom base-85 alphabet,
+  * the encoded payload strings and the custom base-85 alphabet,
   * per-copy seeds, lengths, Adler-32 checksums and permutation keys,
   * the arithmetic byte-transform chain and the integrity/stream constants,
   * the string-cipher key and the per-PC opcode formula,
@@ -17,10 +17,11 @@ Nothing in the script is executed.
 
 from dataclasses import dataclass, field
 import hashlib
+import re
 from luaparser import astnodes as n
 from .errors import RecoveryError
 from .variant import genuine_variant
-from .syntax import assignments, integer, name, parse, source, table_numbers, walk
+from .syntax import normalize_luau, assignments, integer, name, parse, source, table_numbers, walk
 
 U32 = 2**32
 
@@ -88,7 +89,7 @@ class Wrapper:
     handlers: dict = field(repr=False)
     interpreter: object = field(repr=False)
     body: list = field(repr=False)
-    # Payload copy a genuine environment loads; the other two are decoys (see variant.py).
+    # Payload copy a genuine environment loads; others are decoys (see variant.py).
     genuine_variant: int | None = None
 
 
@@ -176,17 +177,24 @@ def uses_fixed_multiplier(function, multiplier):
 
 
 def extract(text):
-    tree = parse(text)
+    normalized = normalize_luau(text)
+    tree = parse(normalized)
     try:
         outer = tree.body.body[0].values[0]
-        main = next(x.values[0] for x in outer.func.body.body
+        loader = outer.func
+        if isinstance(outer, n.Invoke):
+            factory = next(f.value for f in outer.source.fields if name(f.key) == name(outer.func))
+            loader = factory.body.body[-1].values[0]
+        main = next(x.values[0] for x in loader.body.body
                     if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.AnonymousFunction))
         body = main.body.body
         payload_at = next(i for i, x in enumerate(body) if isinstance(x, n.LocalAssign) and x.values
-                          and isinstance(x.values[0], n.Table) and len(x.values[0].fields) == 3
+                          and isinstance(x.values[0], n.Table) and len(x.values[0].fields) > 0
                           and all(isinstance(f.value, n.String) and len(f.value.s) > 1000 for f in x.values[0].fields))
         payloads = [f.value.s.decode('ascii') for f in body[payload_at].values[0].fields]
         metadata = [table_numbers(x.values[0]) for x in body[payload_at + 1:payload_at + 6]]
+        if any(len(row) != len(payloads) for row in metadata):
+            raise RecoveryError("Payload metadata length mismatch")
         alphabet = body[payload_at + 6].values[0].s.decode('ascii')
         if len(alphabet) != 85 or len(set(alphabet)) != 85:
             raise RecoveryError('Transport alphabet must contain 85 distinct characters')
@@ -205,7 +213,15 @@ def extract(text):
         stream = body[stream_at]
         state = name(stream.body.body[0].targets[0])
         stream_mul, stream_inc = affine(stream.body.body[0].values[0], state)
-        numeric_arg = integer(outer.args[3])
+        args = outer.args
+        if isinstance(outer, n.Invoke):
+            # luaparser drops the second argument list of :factory()(...).
+            tail = re.search(r":\s*" + re.escape(name(outer.func)) +
+                             r"\s*\(\s*\)\s*(\([^()]*\))\s*;?\s*\Z", normalized)
+            if not tail:
+                raise RecoveryError("Missing loader arguments")
+            args = parse("return loader" + tail[1]).body.body[0].values[0].args
+        numeric_arg = integer(args[3])
         after = []
         for x in body[stream_at + 1:]:
             if isinstance(x, n.Fornum) and any(isinstance(y, n.Call) and source(y.func) == 'string.char' for y in walk(x)):
@@ -260,7 +276,7 @@ def extract(text):
                        stream_mul, stream_inc, numeric_arg % 256 + 1,
                        after, signature, roll_seed, roll_expected, constant_key, add, modulus,
                         header, pc_mul, dispatch, handlers, interpreter, body,
-                          genuine_variant(text))
+                          genuine_variant(normalized, len(payloads)))
         return wrapper
     except (AttributeError, IndexError, StopIteration, TypeError) as exc:
         raise RecoveryError(f'Unsupported wrapper structure: {exc}') from exc

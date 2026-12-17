@@ -3,7 +3,7 @@
 Turns one encoded payload copy into the raw bytecode container, reimplementing
 the loader's transport layers in Python:
 
-  custom base-85 -> Zstandard -> arithmetic byte transforms -> index
+  custom base-85 -> optional Zstandard -> arithmetic byte transforms -> index
   permutation -> keyed stream cipher -> Adler-32 check -> post-transforms
 
 Some builds compute the permutation in a producer-specific numeric mode
@@ -58,8 +58,8 @@ def base85(text, alphabet):
 
 
 def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
-    if variant not in range(3):
-        raise RecoveryError('Payload variant must be 0, 1, or 2')
+    if variant not in range(len(wrapper.payloads)):
+        raise RecoveryError(f"Payload variant must be between 0 and {len(wrapper.payloads) - 1}")
     if numeric_mode not in {'auto', 'lua', 'signed32-generator'}:
         raise RecoveryError(f'Unknown numeric mode: {numeric_mode}')
     result = Decoded(b'', variant)
@@ -69,15 +69,16 @@ def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
         return blob
 
     blob = stage('base85', base85(wrapper.payloads[variant], wrapper.alphabet))
-    try:
-        # Streaming caps allocation even when the frame omits its decompressed size.
-        with zstandard.ZstdDecompressor().stream_reader(blob) as reader:
-            blob = reader.read(MAX_PAYLOAD + 1)
-            if len(blob) > MAX_PAYLOAD or reader.read(1):
-                raise RecoveryError('Zstandard output exceeds 16 MiB')
-    except zstandard.ZstdError as exc:
-        raise RecoveryError(f'Zstandard decoding failed: {exc}') from exc
-    stage('zstandard', blob)
+    if blob.startswith(zstandard.FRAME_HEADER):
+        try:
+            # Streaming caps allocation even when the frame omits its decompressed size.
+            with zstandard.ZstdDecompressor().stream_reader(blob) as reader:
+                blob = reader.read(MAX_PAYLOAD + 1)
+                if len(blob) > MAX_PAYLOAD or reader.read(1):
+                    raise RecoveryError('Zstandard output exceeds 16 MiB')
+        except zstandard.ZstdError as exc:
+            raise RecoveryError(f'Zstandard decoding failed: {exc}') from exc
+        stage('zstandard', blob)
     for index, transform in enumerate(wrapper.before):
         blob = stage(f'pre_{index}', transform.apply(blob))
     if len(blob) != wrapper.lengths[variant]:

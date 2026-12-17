@@ -2,8 +2,8 @@
 
 Selects the genuine payload copy the way the wrapper does at load time.
 
-A wrapper carries three encoded copies of the program. Only one is genuine; the other
-two decode cleanly (every checksum and guard passes) but are decoys whose string
+A wrapper carries multiple encoded copies of the program. Only one is genuine; the other
+copies decode cleanly (every checksum and guard passes) but are decoys whose string
 constants were sabotaged one character at a time (``"Hvmanoid"``, ``"RunSerwice"``,
 ``" Instance"``). The loader picks a copy from an environment fingerprint::
 
@@ -33,8 +33,8 @@ def _num(text):
     return int(text, 16) if text.lower().startswith('0x') else int(text)
 
 
-def genuine_variant(text):
-    """Return the 0-based index of the genuine payload copy, or None if not recognised."""
+def genuine_variant(text, count=3):
+    """Return the 0-based index for the supplied copy count, or None if not recognised."""
     # Payload strings are huge; drop them so the regexes stay fast.
     text = re.sub(r'"[^"\n]{20000,}"', '""', text)
     head = re.search(
@@ -45,7 +45,7 @@ def genuine_variant(text):
     accumulator, seed = head.group(1), _num(head.group(5))
     block_end = re.search(r'\bend local \w+=\(' + re.escape(accumulator) + r'%\(?' + _NUM
                           + r'\)?\)\+' + _NUM, text[head.end():])
-    if block_end is None or _num(block_end.group(1)) != 3 or _num(block_end.group(2)) != 1:
+    if block_end is None or _num(block_end.group(1)) != count or _num(block_end.group(2)) != 1:
         return None
     block = text[head.end():head.end() + block_end.end()]
     init = re.search(r'local (\w+)=' + _NUM + r' local (\w+)[ ;]', block)
@@ -66,4 +66,4 @@ def genuine_variant(text):
                       + re.escape(mix) + r'\*' + _NUM + r'\)%' + _NUM, block)
     if final is None:
         return None
-    return (seed + value * _num(final.group(1))) % _num(final.group(2)) % 3
+    return (seed + value * _num(final.group(1))) % _num(final.group(2)) % count

@@ -7,6 +7,7 @@ whitelisted numeric language is evaluated. No Lua from the input is ever run.
 """
 
 import math
+import re
 import operator
 from luaparser import ast
 from luaparser import astnodes as n
@@ -98,3 +99,26 @@ def parse(text):
         return ast.parse(text)
     except Exception as exc:
         raise RecoveryError(f'Lua parse failed: {exc}') from exc
+
+
+# Match literals and comments first so encoded data stays byte-identical.
+_LUA_TOKENS = re.compile(
+    r"""(?:--)?\[(=*)\[.*?\]\1\]|--[^\r\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'"""
+    r'|(?P<typed>local\s+\w+)\s*:\s*number(?=\s*=)|[a-zA-Z_]\w*|(?P<number>0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)',
+    re.S,
+)
+
+
+def normalize_luau(text):
+    """Normalize Luau integers and typed numeric locals outside strings and comments."""
+    def replace(match):
+        if match['typed']:
+            return match['typed']
+        if not match['number']:
+            return match[0]
+        token = match[0].replace('_', '')
+        if token.lower().startswith(('0x', '0b')):
+            return str(int(token, 0))
+        return token
+
+    return _LUA_TOKENS.sub(replace, text)

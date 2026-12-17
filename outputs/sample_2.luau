@@ -1,47 +1,57 @@
--- oh my days deobfuscated this obfuscator with this special deobfuscator so insane
-local type, typeof, pcall, error, rawget, getmetatable, ipairs, rawequal = type, typeof, pcall, error, rawget, getmetatable, ipairs, rawequal
+-- Decompiled with NexusServices Deobfuscator
+
+local type, typeof, pcall, error, rawget, getmetatable, ipairs, rawequal =
+    type, typeof, pcall, error, rawget, getmetatable, ipairs, rawequal
 local random = math.random
 local min = math.min
-local v = type(table) == "table" and table.isfrozen or nil
-local v2 = type(task) == "table" and task.spawn or nil
-local v3 = type(task) == "table" and task.wait or wait
-local v4 = rawget(_G, "LOT_DEV") or false
-local v5 = {}
-local function v6(arg)
-    if v4 then
-        print(arg)
+local isfrozen = type(table) == "table" and table.isfrozen or nil
+local spawn = type(task) == "table" and task.spawn or nil
+local wait2 = type(task) == "table" and task.wait or wait
+local LOT_DEV = rawget(_G, "LOT_DEV") or false
+local methods = {}
+
+local function handleFailure(failureCode)
+    if LOT_DEV then
+        print(failureCode)
         return
     end
+
     pcall(function()
         if type(getgenv) == "function" then
-            local v10 = getgenv()
-            if type(v10) == "table" then
-                v10.obfuscatenow = "PROTECT AT [HTTPS://obfuscating.lol](HTTPS://obfuscating.lol) !!!!"
+            local environment = getgenv()
+            if type(environment) == "table" then
+                environment.obfuscatenow = "PROTECT AT [HTTPS://obfuscating.lol](HTTPS://obfuscating.lol) !!!!"
             end
         end
     end)
-    local v11 = arg or 0
+
+    local state = failureCode or 0
     while true do
-        v11 = (v11 * 1103515245 + 12345) % 2147483648
+        state = (state * 1103515245 + 12345) % 2147483648
     end
 end
-local function v7(arg2, arg3)
-    if not arg2 then
-        v6(arg3)
+
+local function checkCondition(condition, code)
+    if not condition then
+        handleFailure(code)
     end
 end
-function v5.ZV()
+
+function methods.ZV()
     if typeof(game) ~= "Instance" then
         return
     end
-    v7(game.ClassName == "DataModel", 7)
-    v7(game.Parent == nil, 7)
-    local v12, v13 = pcall(function()
+    checkCondition(game.ClassName == "DataModel", 7)
+    checkCondition(game.Parent == nil, 7)
+
+    local success, Workspace = pcall(function()
         return game:GetService("Workspace")
     end)
-    v7(v12 and v13 == workspace, 8)
+
+    checkCondition(success and Workspace == workspace, 8)
 end
-local v8 = {
+
+local rows = {
     {"ScriptContext", "GetCoverageStats", "table", nil},
     {"AnalyticsService", "GetDurationLoggerTimestamp", "number", nil},
     {"VoiceChatInternal", "IsVoiceEnabledForUserIdAsync", "boolean", 0},
@@ -58,123 +68,136 @@ local v8 = {
     {"GuiService", "IsTenFootInterface", "boolean", nil},
     {"CollectionService", "GetAllTags", "table", nil}
 }
-local function v9(arg4)
-    local v14 = {}
-    for i, v15 in ipairs(arg4) do
-        v14[i] = v15
+
+local function shuffleCopy(items)
+    local shuffled = {}
+    for index, item in ipairs(items) do
+        shuffled[index] = item
     end
-    for i2 = #v14, 2, -1 do
-        local v16 = random(i2)
-        v14[i2], v14[v16] = v14[v16], v14[i2]
+    for i = #shuffled, 2, -1 do
+        local randomIndex = random(i)
+        shuffled[i], shuffled[randomIndex] = shuffled[randomIndex], shuffled[i]
     end
-    return v14
+    return shuffled
 end
-function v5.Vo()
+
+function methods.Vo()
     if typeof(game) ~= "Instance" then
         return
     end
-    local v17 = v9(v8)
-    local v24 = 0
-    for i3 = 1, min(7, #v17) do
-        local v18 = v17[i3]
-        local v19 = v18[1]
-        local v21 = v18[2]
-        local v26 = v18[3]
-        local v22 = v18[4]
-        local v23, v25 = pcall(function()
-            local v20 = game:GetService(v19)
-            return v20[v21](v20, v22)
+    local shuffledItems = shuffleCopy(rows)
+    local count = 0
+    for i2 = 1, min(7, #shuffledItems) do
+        local item2 = shuffledItems[i2]
+        local serviceName = item2[1]
+        local methodName = item2[2]
+        local expectedType = item2[3]
+        local argument = item2[4]
+
+        local success2, result = pcall(function()
+            local service = game:GetService(serviceName)
+            return service[methodName](service, argument)
         end)
-        if not v23 then
-            if not game:FindService(v19) then
-                v6(3)
+
+        if not success2 then
+            if not game:FindService(serviceName) then
+                handleFailure(3)
             end
         else
-            v24 = v24 + 1
-            v7(typeof(v25) == v26, 1)
-            if type(v25) == "table" and v and v(v25) then
-                v6(2)
+            count = count + 1
+            checkCondition(typeof(result) == expectedType, 1)
+            if type(result) == "table" and isfrozen and isfrozen(result) then
+                handleFailure(2)
             end
         end
     end
-    v7(v24 >= 1, 4)
+    checkCondition(count >= 1, 4)
 end
-function v5.eb()
-    v7(rawequal(type, type), 6)
-    v7(rawequal(pcall, pcall), 6)
-    v7(rawequal(error, error), 6)
-    v7(rawequal(getmetatable, getmetatable), 6)
-    v7(rawequal(rawget, rawget), 6)
-    v7(rawequal(rawequal, rawequal), 6)
-    v7(rawequal(ipairs, ipairs), 6)
-    v7(rawequal(typeof, typeof), 6)
-    v7(rawequal(math.random, random), 6)
+
+function methods.eb()
+    checkCondition(rawequal(type, type), 6)
+    checkCondition(rawequal(pcall, pcall), 6)
+    checkCondition(rawequal(error, error), 6)
+    checkCondition(rawequal(getmetatable, getmetatable), 6)
+    checkCondition(rawequal(rawget, rawget), 6)
+    checkCondition(rawequal(rawequal, rawequal), 6)
+    checkCondition(rawequal(ipairs, ipairs), 6)
+    checkCondition(rawequal(typeof, typeof), 6)
+    checkCondition(rawequal(math.random, random), 6)
 end
-function v5.Isn()
+
+function methods.Isn()
     if typeof(game) ~= "Instance" then
         return
     end
     if Path2DControlPoint ~= nil then
-        local v27, v28 = pcall(function()
+        local success3, path2DControlPoint = pcall(function()
             return Path2DControlPoint.new(UDim2.new(), UDim2.new(), UDim2.new())
         end)
-        if v27 then
-            v7(typeof(v28) == "Path2DControlPoint", 9)
+
+        if success3 then
+            checkCondition(typeof(path2DControlPoint) == "Path2DControlPoint", 9)
         end
     end
     if UDim2 ~= nil then
-        local v29, v30 = pcall(function()
+        local success4, uDim2 = pcall(function()
             return UDim2.new(0, 0, 0, 0)
         end)
-        if v29 then
-            v7(typeof(v30) == "UDim2", 9)
+
+        if success4 then
+            checkCondition(typeof(uDim2) == "UDim2", 9)
         end
     end
     if Vector3 ~= nil then
-        local v31, v32 = pcall(function()
+        local success5, vector3 = pcall(function()
             return Vector3.new(0, 0, 0)
         end)
-        if v31 then
-            v7(typeof(v32) == "Vector3", 9)
+
+        if success5 then
+            checkCondition(typeof(vector3) == "Vector3", 9)
         end
     end
     if CFrame ~= nil then
-        local v33, v34 = pcall(function()
+        local success6, cFrame = pcall(function()
             return CFrame.new()
         end)
-        if v33 then
-            v7(typeof(v34) == "CFrame", 9)
+
+        if success6 then
+            checkCondition(typeof(cFrame) == "CFrame", 9)
         end
     end
     if Color3 ~= nil then
-        local v35, v36 = pcall(function()
+        local success7, color3 = pcall(function()
             return Color3.new(0, 0, 0)
         end)
-        if v35 then
-            v7(typeof(v36) == "Color3", 9)
+
+        if success7 then
+            checkCondition(typeof(color3) == "Color3", 9)
         end
     end
 end
-function v5.TL()
-    v5.ZV()
-    v5.Vo()
-    v5.eb()
-    v5.Isn()
-    if type(v2) == "function" and type(v3) == "function" then
-        v2(function()
+
+function methods.TL()
+    methods.ZV()
+    methods.Vo()
+    methods.eb()
+    methods.Isn()
+    if type(spawn) == "function" and type(wait2) == "function" then
+        spawn(function()
             while true do
-                pcall(v3, 20 + random(25))
-                v5.ZV()
-                v5.Vo()
-                v5.eb()
-                v5.Isn()
+                pcall(wait2, 20 + random(25))
+                methods.ZV()
+                methods.Vo()
+                methods.eb()
+                methods.Isn()
             end
         end)
     end
-    return v5
+    return methods
 end
-v5.TL()
+
+methods.TL()
 print("yo yo yo")
-for i4 = 1, 10 do
+for i3 = 1, 10 do
     warn("wassup")
 end

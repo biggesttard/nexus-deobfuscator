@@ -55,7 +55,7 @@ game:GetService("StarterGui"):SetCore("SendNotification", {
 Duration = 5
 frame.Active = true
 frame.Draggable = true
-textButton3.MouseButton1Down:connect(function()
+onofButton.MouseButton1Down:connect(function()
     if nowe ~= true then
         nowe = true
         for i4 = 1, speeds do
@@ -63,10 +63,10 @@ textButton3.MouseButton1Down:connect(function()
                 local Heartbeat = game:GetService("RunService").Heartbeat
                 tpwalking = true
                 local Character2 = game.Players.LocalPlayer.Character
-                local v40 = Character2 and Character2:FindFirstChildWhichIsA("Humanoid")
-                while tpwalking and Heartbeat:Wait() and Character2 and v40 and v40.Parent do
-                    if v40.MoveDirection.Magnitude > 0 then
-                        Character2:TranslateBy(v40.MoveDirection)
+                local Humanoid2 = Character2 and Character2:FindFirstChildWhichIsA("Humanoid")
+                while tpwalking and Heartbeat:Wait() and Character2 and Humanoid2 and Humanoid2.Parent do
+                    if Humanoid2.MoveDirection.Magnitude > 0 then
+                        Character2:TranslateBy(Humanoid2.MoveDirection)
                     end
                 end
             end)
@@ -76,7 +76,17 @@ textButton3.MouseButton1Down:connect(function()
 
 (`Duration = 5` outside the table is a bug in the original script, reproduced faithfully.)
 
-Full outputs for all three samples are in [`outputs/`](outputs).
+Full outputs for all four samples are in [`outputs/`](outputs).
+
+### NexusServices v4.3
+
+Compare the [protected sample](samples/nexus_v4_3.lua) with its [recovered Luau](outputs/nexus_v4_3.luau). To reproduce the output, run the following command from the repository root.
+
+```sh
+nexus-deobfuscator decompile samples/nexus_v4_3.lua --strict -o recovered.luau
+```
+
+The parser also supports the NexusServices v4.3 table factory, typed numeric locals, binary and separated integer literals, and uncompressed payloads. The wrapper determines the number of copies. For a six-copy build, `--variant 5` selects the last copy. Omit the flag for automatic selection.
 
 ---
 
@@ -98,7 +108,7 @@ The deobfuscator runs a 7-stage static pipeline, with no interpreter and no gues
                ▼
 ┌──────────────────────────────────┐
 │  2. Fingerprint Resolution       │ ➔ Picks the genuine payload copy;
-│                                  │   the other two are decoys
+│                                  │   the remaining copies are decoys
 └──────────────┬───────────────────┘
                │
                ▼
@@ -139,9 +149,9 @@ The deobfuscator runs a 7-stage static pipeline, with no interpreter and no gues
 
 1. **Wrapper Extraction** (`wrapper.py`): Parses the protected file into a Lua AST and pulls out everything the loader needs: the custom base-85 alphabet, per-copy seeds, lengths and checksums, permutation keys, the byte-transform chain, the string cipher key, and the VM dispatch table with all of its handlers. Nothing depends on the randomised variable names.
 
-2. **Fingerprint Resolution** (`variant.py`): The wrapper ships three payload copies, and all three decode cleanly and pass every checksum. Only one is genuine. The other two are decoys with string constants sabotaged one character at a time (`"Hvmanoid"`, `"RunSerwice"`, `" Instance"`). At load time the wrapper hashes 12 environment probes into an index. This stage evaluates that hash statically, so the decoder always picks the copy a real client would run.
+2. **Fingerprint Resolution** (`variant.py`): A wrapper can ship multiple payload copies that pass every checksum. Only one is genuine. The others are decoys with string constants sabotaged one character at a time (`"Hvmanoid"`, `"RunSerwice"`, `" Instance"`). At load time the wrapper hashes 12 environment probes into an index. This stage evaluates that hash statically, so the decoder always picks the copy a real client would run.
 
-3. **Payload Decoding** (`decoder.py`, `container.py`): Runs base-85, Zstandard decompression, the arithmetic byte transforms, and the inverse permutation. It then parses the checked binary container: five checksummed sections per prototype, constants, nested prototypes, and per-instruction guards. It also handles the producer-compatibility numeric mode some builds need (signed 32-bit products with a truncating remainder).
+3. **Payload Decoding** (`decoder.py`, `container.py`): Runs base-85, optional Zstandard decompression, the arithmetic byte transforms, and the inverse permutation. It then parses the checked binary container: five checksummed sections per prototype, constants, nested prototypes, and per-instruction guards. It also handles the producer-compatibility numeric mode some builds need (signed 32-bit products with a truncating remainder).
 
 4. **Bytecode Recovery** (`handlers.py`, `disassembler.py`, `stack.py`): Classifies each randomised VM handler from its own code: operation, stack effect, operand mode, branch polarity, and method-call/multi-return flags. It then decodes the per-PC opcode formula and verifies that stack heights agree on every edge.
 
@@ -149,7 +159,7 @@ The deobfuscator runs a 7-stage static pipeline, with no interpreter and no gues
 
 6. **Expression Recovery** (`decompiler.py`): Symbolically executes the stack VM to rebuild expressions and strips junk sequences (`PUSH_NIL; NOT; POP`, `NOT NOT`, triple `SWAP`). It recognises compiler idioms: multiple assignment, `obj:Method()` calls, and table constructors. VM scope cells are mapped to real lexically scoped `local`s, and closures become `local function` / `function a.b()`.
 
-7. **Naming & Cleanup** (`decompiler.py`, `tree.py`): Gives variables readable names from context: `GetService("Players")` gives `Players`, `Instance.new("Frame")` gives `frame`, `ipairs` loops give `i, v`, and cached builtins give `local type = type`. It also removes every `continue` by restructuring, merges declarations, checks that every variable resolves lexically, and pretty-prints with correct precedence.
+7. **Naming & Cleanup** (`decompiler.py`, `tree.py`): Gives variables readable names from context: `GetService("Players")` gives `Players`, `Instance.new("Frame")` gives `frame`, `ipairs` loops give `index, item`, and cached builtins give `local type = type`. It also removes every `continue` by restructuring, merges declarations, checks that every variable resolves lexically, and pretty-prints with correct precedence.
 
 ---
 
@@ -160,7 +170,7 @@ The `verify` command runs two independent outputs in Lua 5.4, both against a rec
 - the **literal translation**, a near-mechanical rendering of every VM instruction, and
 - the **structured decompilation**.
 
-Every global read, index, assignment, call, comparison and arithmetic operation on game objects is logged, callbacks are invoked, and runs are bounded by an instruction budget. The two event logs must be identical across two random seeds, with the script's developer flag on and off. All three samples pass in every configuration.
+Every global read, index, assignment, call, comparison and arithmetic operation on game objects is logged, callbacks are invoked, and runs are bounded by an instruction budget. The two event logs must be identical across two random seeds, with the script's developer flag on and off. The three original samples pass in every configuration. The v4.3 sample is tested statically.
 
 ---
 
@@ -210,7 +220,7 @@ nexus-deobfuscator disassemble obfuscated.lua -o listing.txt
 | `--strict` | Fail instead of falling back when structuring is impossible |
 | `--low-level` | Literal per-instruction translation (`goto`-based, explicit VM scopes) |
 | `--fallback` | Annotated low-level instruction listing |
-| `--variant 0\|1\|2` | Force a payload copy (default: the genuine one from the fingerprint) |
+| `--variant INDEX` | Force a zero-based payload copy (default: the genuine one from the fingerprint) |
 | `--salvage` | Continue past section checksum mismatches |
 | `--budget <n>` | Lua instruction budget per `verify` run |
 
@@ -241,7 +251,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-The suite has 36 tests and runs on every push via GitHub Actions. They cover all three payload copies of every sample, malformed varints, stack analysis, synthetic VM programs executed under real Lua, CLI round trips, fingerprint selection, and real-Lua differential runs of every sample. A full run takes a few minutes.
+GitHub Actions runs the suite on pushes to `main` and on pull requests. Tests cover all six copies of the v4.3 sample, its exact structured output, all three copies of each earlier sample, malformed varints, stack analysis, synthetic VM programs executed under real Lua, CLI round trips, fingerprint selection, and differential runs of the three original samples in Lua. A full run takes a few minutes.
 
 ---
 

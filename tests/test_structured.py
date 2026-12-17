@@ -60,10 +60,14 @@ def test_structured_output_is_readable_lua(filename):
     lua = render_structured(root, wrapper, dialect='lua')
 
     for source in (luau, lua):
-        assert source.startswith('-- oh my days deobfuscated this obfuscator')
+        assert source.startswith('-- Decompiled with NexusServices Deobfuscator')
         # None of the VM machinery survives: no scopes, packs or per-PC labels.
         for artifact in ('__scope', '__pack', '__get_name', '__proto', '::__pc_'):
             assert artifact not in source
+    if filename == "sample 3.lua":
+        assert "local upButton =" in luau
+        assert "local speedLabel =" in luau
+        assert "speed > upperLimit" in luau
     assert not re.search(r'\bgoto\b', luau)
     lupa = pytest.importorskip('lupa')
     compiled, error = _compiles(lupa, lua)
@@ -91,6 +95,11 @@ def test_structured_names_localized_builtins_after_their_globals():
 
     assert 'local type, typeof, pcall, error, rawget' in source
     assert 'local random = math.random' in source
+    assert 'local function checkCondition(condition, code)' in source
+    assert 'local methodName =' in source
+    assert 'local service = game:GetService(serviceName)' in source
+    assert 'local expectedType =' in source
+    assert 'end\n\nlocal function' in source
     assert 'print(' in source
 
 
@@ -199,3 +208,13 @@ def test_decompile_and_verify_cli(tmp_path, capsys):
     assert main(['verify', source, '-o', str(report_path)]) == 0
     lines = report_path.read_text(encoding='utf-8').splitlines()
     assert len(lines) == 4 and all(' ok ' in line for line in lines)
+
+
+def test_literal_consumed_by_folded_branch_is_skipped():
+    from nexus_deobfuscator.flow import FlowGraph
+
+    program = _branch_program()
+    program.instructions[0].operation = 'PUSH_TRUE'
+    assert FlowGraph(program).start == 4
+    program.instructions[0].operation = 'PUSH_FALSE'
+    assert FlowGraph(program).start == 2

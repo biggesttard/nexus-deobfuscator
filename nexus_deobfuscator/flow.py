@@ -94,11 +94,11 @@ class FlowGraph:
         return pc
 
     def _skip_dead_pushes(self):
-        """Mark ``PUSH <literal>; POP`` pairs as no-ops.
+        """Skip literal pushes consumed by POP or an already folded conditional.
 
         The obfuscator inserts these anywhere, including in front of a generic-for
         ``ITERATOR_NEXT``, where they would otherwise hide the loop header. The pair
-        is skipped only when the POP has no other predecessor, so it is stack-neutral
+        is skipped only when the consumer has no other predecessor, so it is stack-neutral
         on every path.
         """
         preds = {}
@@ -114,7 +114,9 @@ class FlowGraph:
             if len(following) != 1 or following[0] == EXIT:
                 continue
             pop = self.by_pc[following[0]]
-            if pop.operation != 'POP' or preds.get(pop.pc) != [pc] or pop.pc in self.folded:
+            if preds.get(pop.pc) != [pc]:
+                continue
+            if pop.operation != 'POP' and pop.pc not in self.folded:
                 continue
             after = self._raw_successors(pop.pc)
             if len(after) == 1:
