@@ -8,6 +8,8 @@
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue?logo=python&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
+<img src="docs/images/update.gif" width="360" alt="Update meme with a green arrow and the caption Updated in 1.3 seconds">
+
 [Demo](#demo) · [v4.3 Examples](#nexusservices-v43) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Library](#library) · [Limitations](#limitations)
 
 </div>
@@ -108,14 +110,6 @@ end)
 
 print("this still runs")
 ```
-
-<details>
-<summary>Just for fun · The v4.3 update</summary>
-
-<p align="center">
-  <img src="docs/images/update.gif" width="360" alt="Update meme with a green arrow and the caption Updated in 1.3 seconds">
-</p>
-</details>
 
 ---
 
