@@ -82,7 +82,7 @@ def test_structured_output_matches_literal_translation_at_runtime(filename):
     wrapper, root = _recover(filename)
     candidate = render_structured(root, wrapper, dialect='lua')
 
-    reports = differential_check(reference, candidate, seeds=(1,))
+    reports = differential_check(reference, candidate, seeds=(1,), packed_reference=True)
     assert reports
     for key, report in reports:
         assert report.ok, (key, report.mismatch)

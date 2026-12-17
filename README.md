@@ -16,8 +16,8 @@
 
 A static deobfuscator for Lua protected by **NexusServices** (obfuscating.lol), the stack-VM obfuscator used to lock down Roblox scripts. It parses the wrapper, decodes the payload, and recovers the randomised VM's handler table. It then rebuilds the bytecode and decompiles it back to structured Lua you can actually read, edit, and search.
 
-- **Fully static.** The protected script is never executed, and nothing touches the network.
-- **Verified.** A differential checker runs the recovered source against a literal translation of the bytecode in real Lua and compares every observable effect.
+- **Static recovery.** Decoding and decompilation never execute the input. The optional `verify` command runs generated Lua.
+- **Verified.** A differential checker runs the recovered source against a literal translation of the bytecode in real Lua and compares recorded events and return values.
 - **Readable output.** Real `if`/`while`/`for` structure, `local`s, method calls, closures, and context-aware variable names. No `goto` soup.
 
 ---
@@ -170,7 +170,9 @@ The `verify` command runs two independent outputs in Lua 5.4, both against a rec
 - the **literal translation**, a near-mechanical rendering of every VM instruction, and
 - the **structured decompilation**.
 
-Every global read, index, assignment, call, comparison and arithmetic operation on game objects is logged, callbacks are invoked, and runs are bounded by an instruction budget. The two event logs must be identical across two random seeds, with the script's developer flag on and off. The three original samples pass in every configuration. The v4.3 sample is tested statically.
+The verifier compares recorded interactions with mock game objects and the values returned by each program. It runs with two random seeds and with the developer flag on and off. Tables are summarized by key count and functions by type. A match only covers the paths exercised by the mock. If the literal translation runs out of instructions after logging events, `prefix-match` means the observed prefix matched (exit 0). An empty prefix fails verification. The v4.3 sample is tested statically.
+
+**Use `verify` only with trusted inputs.** Generated Lua runs in the current process. The instruction hook limits the main Lua thread in steps of 1,000 instructions. It cannot enforce a memory or wall-clock limit.
 
 ---
 
@@ -222,7 +224,7 @@ nexus-deobfuscator disassemble obfuscated.lua -o listing.txt
 | `--fallback` | Annotated low-level instruction listing |
 | `--variant INDEX` | Force a zero-based payload copy (default: the genuine one from the fingerprint) |
 | `--salvage` | Continue past section checksum mismatches |
-| `--budget <n>` | Lua instruction budget per `verify` run |
+| `--budget <n>` | Lua instruction budget per `verify` run (minimum 1,000, rounded down to a multiple of 1,000) |
 
 ---
 
