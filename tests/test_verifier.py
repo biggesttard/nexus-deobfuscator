@@ -1,7 +1,7 @@
 import pytest
 
 from nexus_deobfuscator.errors import RecoveryError
-from nexus_deobfuscator.verifier import differential_check, run_logged
+from nexus_deobfuscator.verifier import compare_logs, differential_check, run_logged
 
 
 pytest.importorskip('lupa')
@@ -39,3 +39,8 @@ def test_empty_prefix_cannot_pass_verification():
 def test_invalid_source_reports_recovery_error():
     with pytest.raises(RecoveryError, match='could not load'):
         run_logged('return )')
+
+
+def test_prefix_match_requires_every_reference_event():
+    assert not compare_logs(['a', 'b', 'BUDGET'], ['a', 'BUDGET']).ok
+    assert compare_logs(['a', 'BUDGET'], ['a', 'b', 'BUDGET']).ok

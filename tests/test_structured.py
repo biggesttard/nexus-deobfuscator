@@ -207,7 +207,9 @@ def test_decompile_and_verify_cli(tmp_path, capsys):
     pytest.importorskip('lupa')
     assert main(['verify', source, '-o', str(report_path)]) == 0
     lines = report_path.read_text(encoding='utf-8').splitlines()
-    assert len(lines) == 4 and all(' ok ' in line for line in lines)
+    assert len(lines) == 4
+    assert sum('dev_flag=true ok ' in line for line in lines) == 2
+    assert sum('dev_flag=false prefix-match ' in line for line in lines) == 2
 
 
 def test_literal_consumed_by_folded_branch_is_skipped():

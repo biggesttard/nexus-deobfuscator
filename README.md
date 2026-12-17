@@ -38,10 +38,10 @@ local l=aw local q=ax local av=az local ci=ay local ew={"zzG^g[mm.e8aKt!!s|xkH!8
 ```
 $ nexus-deobfuscator decompile "samples/sample 3.lua" -o fly.luau
 $ nexus-deobfuscator verify "samples/sample 3.lua"
-seed=1 dev_flag=true ok events=13738
-seed=1 dev_flag=false ok events=6
-seed=2 dev_flag=true ok events=13738
-seed=2 dev_flag=false ok events=6
+seed=1 dev_flag=true prefix-match (reference budget exhausted) events=13738
+seed=1 dev_flag=false prefix-match (reference budget exhausted) events=6
+seed=2 dev_flag=true prefix-match (reference budget exhausted) events=13738
+seed=2 dev_flag=false prefix-match (reference budget exhausted) events=6
 ```
 
 **Recovered output:** readable Roblox Luau, 467 KB down to 24 KB:

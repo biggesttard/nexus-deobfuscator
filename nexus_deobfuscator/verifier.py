@@ -237,8 +237,8 @@ def compare_logs(reference, candidate):
             mismatch = f'event counts differ: reference {len(ref)} vs structured {len(cand)}'
         elif not ref_exhausted and cand_exhausted:
             mismatch = 'structured program exhausted its budget before the reference finished'
-        elif ref_exhausted and not cand_exhausted and len(cand) < len(ref):
-            mismatch = 'structured program finished before reproducing the reference events'
+        elif ref_exhausted and len(cand) < len(ref):
+            mismatch = 'structured program did not reproduce all recorded reference events'
     return DifferentialReport(len(ref), len(cand), limit, ref_exhausted, cand_exhausted, mismatch)
 
 
