@@ -28,11 +28,15 @@ return {factory=function(self) """
     assert normalize_luau('local ready : boolean = false') == 'local ready = false'
 
 
-def test_factory_with_six_payloads():
+@pytest.mark.parametrize('sample, genuine', [
+    ('nexus_v4_3', 5),
+    ('nexus_v4_3_task_loop', 3),
+])
+def test_factory_with_six_payloads(sample, genuine):
     project = Path(__file__).parents[1]
-    wrapper = extract((project / 'samples/nexus_v4_3.lua').read_text(encoding='utf-8'))
+    wrapper = extract((project / 'samples' / f'{sample}.lua').read_text(encoding='utf-8'))
     assert len(wrapper.payloads) == 6
-    assert wrapper.genuine_variant == 5
+    assert wrapper.genuine_variant == genuine
 
     for index in range(len(wrapper.payloads)):
         decoded = decode(wrapper, index)
@@ -40,7 +44,7 @@ def test_factory_with_six_payloads():
         root = parse_container(decoded.data, wrapper, strict_checksums=True)
         assert not any(proto.child_errors for proto in root.walk())
         if index == wrapper.genuine_variant:
-            expected = (project / 'outputs/nexus_v4_3.luau').read_text(encoding='utf-8')
+            expected = (project / 'outputs' / f'{sample}.luau').read_text(encoding='utf-8')
             assert render_structured(root, wrapper) == expected
 
     for index in (-1, 6):

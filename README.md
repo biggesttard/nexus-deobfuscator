@@ -8,7 +8,7 @@
 ![Python](https://img.shields.io/badge/python-3.11%2B-blue?logo=python&logoColor=white)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 
-[Demo](#demo) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Library](#library) · [Limitations](#limitations)
+[Demo](#demo) · [v4.3 Examples](#nexusservices-v43) · [How It Works](#how-it-works) · [Quick Start](#quick-start) · [CLI Reference](#cli-reference) · [Library](#library) · [Limitations](#limitations)
 
 </div>
 
@@ -78,17 +78,44 @@ onofButton.MouseButton1Down:connect(function()
 
 (`Duration = 5` outside the table is a bug in the original script, reproduced faithfully.)
 
-Full outputs for all four samples are in [`outputs/`](outputs).
+The [outputs directory](outputs) contains the recovered Luau for all five samples.
 
 ### NexusServices v4.3
 
-Compare the [protected sample](samples/nexus_v4_3.lua) with its [recovered Luau](outputs/nexus_v4_3.luau). To reproduce the output, run the following command from the repository root.
+Both v4.3 examples use a table factory with six uncompressed payload copies. The parser handles local variables annotated with `number` or `boolean`, binary literals, and underscores in integer literals.
+
+| Example | Protected Lua | Recovered Luau | Selected variant (zero-based) |
+|---|---|---|---|
+| Greeting | [Input](samples/nexus_v4_3.lua) | [Output](outputs/nexus_v4_3.luau) | 5 |
+| Background task loop | [Input](samples/nexus_v4_3_task_loop.lua) | [Output](outputs/nexus_v4_3_task_loop.luau) | 3 |
+
+Run these commands from the repository root to inspect the task loop and reproduce its output. The decompiler selects the payload automatically. The `--strict` flag makes the command fail if it cannot recover structured code.
 
 ```sh
-nexus-deobfuscator decompile samples/nexus_v4_3.lua --strict -o recovered.luau
+python -m nexus_deobfuscator inspect samples/nexus_v4_3_task_loop.lua
+python -m nexus_deobfuscator decompile samples/nexus_v4_3_task_loop.lua --strict -o task_loop.luau
 ```
 
-The parser also supports the NexusServices v4.3 table factory, locals annotated with `number` or `boolean`, binary and separated integer literals, and uncompressed payloads. The wrapper determines the number of copies. For a six-copy build, `--variant 5` selects the last copy. Omit the flag for automatic selection.
+The recovered script ends with a background task that waits one second between prints. The final print runs outside the loop.
+
+```lua
+task.spawn(function()
+    while true do
+        print("test")
+        task.wait(1)
+    end
+end)
+
+print("this still runs")
+```
+
+<details>
+<summary>Just for fun · The v4.3 update</summary>
+
+<p align="center">
+  <img src="docs/images/update.gif" width="360" alt="Update meme with a green arrow and the caption Updated in 1.3 seconds">
+</p>
+</details>
 
 ---
 
@@ -172,7 +199,7 @@ The `verify` command runs two independent outputs in Lua 5.4, both against a rec
 - the **literal translation**, a near-mechanical rendering of every VM instruction, and
 - the **structured decompilation**.
 
-The verifier compares recorded interactions with mock game objects and the values returned by each program. It runs with two random seeds and with the developer flag on and off. Tables are summarized by key count and functions by type. A match only covers the paths exercised by the mock. If the literal translation runs out of instructions after logging events, `prefix-match` means the observed prefix matched (exit 0). An empty prefix fails verification. The v4.3 sample is tested statically.
+The verifier compares recorded interactions with mock game objects and the values returned by each program. It runs with two random seeds and with the developer flag on and off. Tables are summarized by key count and functions by type. A match only covers the paths exercised by the mock. If the literal translation runs out of instructions after logging events, `prefix-match` means the observed prefix matched (exit 0). An empty prefix fails verification. The test suite checks both v4.3 samples statically.
 
 **Use `verify` only with trusted inputs.** Generated Lua runs in the current process. The instruction hook limits the main Lua thread in steps of 1,000 instructions. It cannot enforce a memory or wall-clock limit.
 
@@ -255,13 +282,13 @@ pip install -e ".[test]"
 pytest
 ```
 
-GitHub Actions runs the suite on pushes to `main` and on pull requests. Tests cover all six copies of the v4.3 sample, its exact structured output, all three copies of each earlier sample, malformed varints, stack analysis, synthetic VM programs executed under real Lua, CLI round trips, fingerprint selection, and differential runs of the three original samples in Lua. A full run takes a few minutes.
+GitHub Actions runs the suite on pushes to `main` and on pull requests. For each v4.3 sample, the tests validate all six payload copies, check the selected variant, and compare the recovered source with the checked-in Luau file. The suite also covers all three copies of each earlier sample, malformed varints, stack analysis, synthetic VM programs, CLI round trips, and differential runs of the three original samples in Lua. A full run takes a few minutes.
 
 ### Large v4.3 files
 
 The parser keeps large, unescaped payload strings outside the Lua lexer. The decoder validates the selected payload once and reuses the parsed container. Handler analysis runs once per selector for each binding pass.
 
-Run `python -m pytest -q tests/test_large.py` to check a generated 12 MB wrapper, 10,000 extra statements, arithmetic near signed integer boundaries, and fallback behavior. The tests derive these inputs from the v4.3 sample and do not execute the generated code.
+Run `python -m pytest -q tests/test_large.py` to check a generated 12 MB wrapper, 10,000 extra statements, arithmetic near signed integer boundaries, and fallback behavior. The tests derive these inputs from the v4.3 greeting sample and do not execute the generated code.
 
 ---
 
