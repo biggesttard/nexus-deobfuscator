@@ -104,13 +104,14 @@ def parse(text):
 # Match literals and comments first so encoded data stays byte-identical.
 _LUA_TOKENS = re.compile(
     r"""(?:--)?\[(=*)\[.*?\]\1\]|--[^\r\n]*|"(?:\\.|[^"\\]++)*"|'(?:\\.|[^'\\]++)*'"""
-    r'|(?P<typed>local\s+\w+)\s*:\s*number(?=\s*=)|[a-zA-Z_]\w*|(?P<number>0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)',
+    r'|(?P<typed>local\s+\w+)\s*:\s*(?:number|boolean)(?=\s*=)'
+    r'|[a-zA-Z_]\w*|(?P<number>0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)',
     re.S,
 )
 
 
 def normalize_luau(text, *, literals=None):
-    """Normalize Luau integers and typed numeric locals outside strings and comments."""
+    """Normalize Luau integers and number/boolean locals outside strings and comments."""
     # Keep large, unescaped ASCII strings out of ANTLR's per-character token
     # buffers. The caller restores them by raw spelling, never decoded value.
     prefix = '__nexus_literal_'

@@ -19,6 +19,15 @@ local v0xff = {'0b11', "0X4_2", [=[local a:number=0b01]=]}"""
         protected + '\nlocal n=2+255+1000')
 
 
+def test_boolean_locals_in_factory_preserve_payload_and_comments():
+    prefix = """-- local flag:boolean=true
+local payload = "local flag:boolean=false"
+return {factory=function(self) """
+    assert normalize_luau(prefix + 'local flag:boolean=true return flag end}') == (
+        prefix + 'local flag=true return flag end}')
+    assert normalize_luau('local ready : boolean = false') == 'local ready = false'
+
+
 def test_factory_with_six_payloads():
     project = Path(__file__).parents[1]
     wrapper = extract((project / 'samples/nexus_v4_3.lua').read_text(encoding='utf-8'))

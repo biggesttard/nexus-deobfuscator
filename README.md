@@ -88,7 +88,7 @@ Compare the [protected sample](samples/nexus_v4_3.lua) with its [recovered Luau]
 nexus-deobfuscator decompile samples/nexus_v4_3.lua --strict -o recovered.luau
 ```
 
-The parser also supports the NexusServices v4.3 table factory, typed numeric locals, binary and separated integer literals, and uncompressed payloads. The wrapper determines the number of copies. For a six-copy build, `--variant 5` selects the last copy. Omit the flag for automatic selection.
+The parser also supports the NexusServices v4.3 table factory, locals annotated with `number` or `boolean`, binary and separated integer literals, and uncompressed payloads. The wrapper determines the number of copies. For a six-copy build, `--variant 5` selects the last copy. Omit the flag for automatic selection.
 
 ---
 
