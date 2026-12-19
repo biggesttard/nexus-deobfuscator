@@ -116,21 +116,57 @@ class Wrapper:
     genuine_variant: int | None = None
 
 
-def affine(update, state):
-    increment = integer(update, {state: 0})
-    multiplier = (integer(update, {state: 1}) - increment) % U32
+def transform_locals(body, pos, state):
+    """Resolve the contiguous local declarations from the state seed to its loop."""
+    for start in range(pos - 1, -1, -1):
+        stmt = body[start]
+        if not (isinstance(stmt, n.LocalAssign) and len(stmt.targets) == len(stmt.values) == 1):
+            raise RecoveryError('Expected a local post-transform constant')
+        if name(stmt.targets[0]) == state:
+            break
+    else:
+        raise RecoveryError('Missing post-transform state')
+    env = {}
+    for stmt in body[start:pos]:
+        target, value = name(stmt.targets[0]), stmt.values[0]
+        if target in env or ('bytes', target) in env:
+            raise RecoveryError('Ambiguous post-transform constant')
+        if isinstance(value, n.String):
+            # luaparser UTF-8 encodes high decimal escapes in .s. Use their raw spelling.
+            if not re.fullmatch(r'(?:\\[0-9]{3})+', value.raw):
+                raise RecoveryError('Unsupported packed constant string')
+            try:
+                env['bytes', target] = bytes(map(int, value.raw.split('\\')[1:]))
+            except ValueError as exc:
+                raise RecoveryError('Invalid packed constant byte') from exc
+        else:
+            env[target] = integer(value, env)
+    if state not in env:
+        raise RecoveryError('Missing numeric post-transform state')
+    return env
+
+
+def affine(update, state, env=None):
+    def at(value):
+        return integer(update, {**(env or {}), state: value})
+
+    increment = at(0)
+    multiplier = (at(1) - increment) % U32
     for probe in [17, 65535, U32 - 1]:
-        if integer(update, {state: probe}) != (probe * multiplier + increment) % U32:
+        if at(probe) != (probe * multiplier + increment) % U32:
             raise RecoveryError('State recurrence is not supported affine u32 arithmetic')
     return multiplier, increment
 
 
-def floor_divisor(node, state):
+def floor_divisor(node, state, env=None):
     for part in walk(node):
         if isinstance(part, n.Call) and source(part.func) == 'math.floor':
             arg = part.args[0]
             if type(arg).__name__ == 'FloatDivOp' and name(arg.left) == state:
-                return integer(arg.right)
+                divisor = integer(arg.right, env)
+                if divisor <= 0:
+                    raise RecoveryError('Invalid state-byte extraction divisor')
+                return divisor
     raise RecoveryError('Missing state-byte extraction divisor')
 
 
@@ -258,14 +294,15 @@ def extract(text):
                 update = x.body.body[0]
                 variable = name(update.targets[0])
                 pos = body.index(x)
-                seed = integer(body[pos - 1].values[0])
-                mul, inc = affine(update.values[0], variable)
+                constants = transform_locals(body, pos, variable)
+                seed = constants.pop(variable)
+                mul, inc = affine(update.values[0], variable, constants)
                 output = next(y for y in walk(x) if isinstance(y, n.Call) and source(y.func) == 'string.char')
                 expression = output.args[0]
                 if type(expression).__name__ != 'ModOp' or type(expression.left).__name__ != 'SubOp':
                     raise RecoveryError('Unsupported post-transform byte expression')
                 position_expr = expression.left.right
-                after.append(PostTransform(seed, mul, inc, floor_divisor(x, variable),
+                after.append(PostTransform(seed, mul, inc, floor_divisor(x, variable, constants),
                                             position_expr, name(x.target)))
                 if len(after) == 4:
                     after_end = pos

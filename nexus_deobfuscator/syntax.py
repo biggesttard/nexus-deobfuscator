@@ -60,6 +60,13 @@ def number(node, env=None, *, numeric_mode='lua'):
         return node.n
     if isinstance(node, n.Name) and node.id in env:
         return env[node.id]
+    if isinstance(node, n.Invoke) and name(node.func) == 'byte' and len(node.args) == 1:
+        data = env.get(('bytes', name(node.source)))
+        if isinstance(data, bytes):
+            index = integer(node.args[0], env, numeric_mode=numeric_mode)
+            if not 1 <= index <= len(data):
+                raise RecoveryError('Packed constant byte index out of bounds')
+            return data[index - 1]
     kind = type(node).__name__
     if kind in OPS:
         left = number(node.left, env, numeric_mode=numeric_mode)
