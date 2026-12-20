@@ -112,13 +112,15 @@ def parse(text):
 _LUA_TOKENS = re.compile(
     r"""(?:--)?\[(=*)\[.*?\]\1\]|--[^\r\n]*|"(?:\\.|[^"\\]++)*"|'(?:\\.|[^'\\]++)*'"""
     r'|(?P<typed>local\s+\w+)\s*:\s*(?:number|boolean)(?=\s*=)'
+    r'|local\s+type\b|(?P<alias>type\s+[a-zA-Z_]\w*\s*=\s*(?:number|boolean|string)\b)'
+    r'(?=\s*(?:[a-zA-Z_;]|\Z))'
     r'|[a-zA-Z_]\w*|(?P<number>0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)',
     re.S,
 )
 
 
 def normalize_luau(text, *, literals=None):
-    """Normalize Luau integers and number/boolean locals outside strings and comments."""
+    """Normalize Luau integers, typed locals and primitive type aliases outside literals."""
     # Keep large, unescaped ASCII strings out of ANTLR's per-character token
     # buffers. The caller restores them by raw spelling, never decoded value.
     prefix = '__nexus_literal_'
@@ -135,6 +137,9 @@ def normalize_luau(text, *, literals=None):
                 literals[key] = raw
                 return '"' + key + '"'
 
+        if match['alias']:
+            # Type aliases have no runtime effect. Preserve offsets for parse errors.
+            return re.sub(r'\S', ' ', match[0])
         if match['typed']:
             return match['typed']
         if not match['number']:
