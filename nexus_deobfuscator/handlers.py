@@ -11,7 +11,8 @@ Input:  the ``Wrapper`` handlers and decoded prototypes.
 Output: semantics bound onto each ``Instruction``; ``call_modes`` for calls.
 """
 
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, field
 from luaparser import astnodes as n
 from .syntax import name, source, walk
 
@@ -35,6 +36,7 @@ class HandlerHelpers:
     constant_pool: str | None
     scope_values_field: str | None
     arguments: str | None
+    operators: dict = field(default_factory=dict, compare=False, repr=False)
 
 
 @dataclass(frozen=True)
@@ -47,8 +49,74 @@ class HandlerSemantics:
     branch_when: str | None = None
 
 
-def _has_count_decrement(function):
-    return any(type(node).__name__ == 'SubOp' for node in walk(function))
+def _stack_role(fn):
+    """Some builds use extra parameters as scratch locals, including in pop."""
+    nodes = list(walk(fn.body))
+    if not any(isinstance(node, n.Return) for node in nodes):
+        return 'push' if fn.args else None
+    for stmt in nodes:
+        if isinstance(stmt, n.Assign):
+            for target, value in zip(stmt.targets, stmt.values):
+                if (isinstance(value, n.SubOp) and name(target)
+                        and name(value.left) == name(target)
+                        and isinstance(value.right, n.Number) and value.right.n == 1):
+                    return 'pop'
+    return 'peek' if not fn.args else None
+
+
+def _operator_tables(body):
+    """Index pure, single-return operator helpers by local table and numeric slot."""
+    operators = {}
+    for stmt in body:
+        if not isinstance(stmt, n.Assign):
+            continue
+        for target, fn in zip(stmt.targets, stmt.values):
+            if not (isinstance(target, n.Index) and name(target.value)
+                    and isinstance(target.idx, n.Number)):
+                continue
+            key = (name(target.value), target.idx.n)
+            operators.pop(key, None)
+            if not (isinstance(fn, n.AnonymousFunction) and len(fn.body.body) == 1):
+                continue
+            ret = fn.body.body[0]
+            if not isinstance(ret, n.Return) or len(ret.values) != 1:
+                continue
+            expr, op = _expression(ret.values[0])
+            if op:
+                operands = [expr.left, expr.right]
+            elif isinstance(expr, (n.UMinusOp, n.ULNotOp, n.ULengthOP)):
+                operands = [expr.operand]
+            else:
+                continue
+            # Only direct argument order is supported. Never fold composite helpers.
+            params = [name(arg) for arg in fn.args]
+            if (all(params) and len(set(params)) == len(params)
+                    and params == [name(arg) for arg in operands]):
+                operators[key] = ret.values[0]
+    return operators
+
+
+def _resolve_operator(expr, operators):
+    """Substitute actual operands without mutating the shared definition or handler."""
+    if not (isinstance(expr, n.Call) and isinstance(expr.func, n.Index)
+            and isinstance(expr.func.idx, n.Number)):
+        return expr
+    template = operators.get((name(expr.func.value), expr.func.idx.n))
+    if template is None:
+        return expr
+    inner, op = _expression(template)
+    result = copy(inner)
+    if op and len(expr.args) == 2:
+        result.left, result.right = expr.args
+    elif not op and len(expr.args) == 1:
+        result.operand = expr.args[0]
+    else:
+        return expr
+    if inner is template:
+        return result
+    floor = copy(template)
+    floor.args = [result]
+    return floor
 
 
 def _derive_helpers(wrapper):
@@ -68,12 +136,9 @@ def _derive_helpers(wrapper):
                 if isinstance(value, n.AnonymousFunction) and name(target):
                     assigned.append((name(target), value))
 
-    pushes = [identifier for identifier, fn in assigned if len(fn.args) == 1]
-    pops = [identifier for identifier, fn in assigned
-            if len(fn.args) == 0 and _has_count_decrement(fn)]
-    peeks = [identifier for identifier, fn in assigned
-             if len(fn.args) == 0 and not _has_count_decrement(fn)
-             and any(isinstance(node, n.Return) for node in walk(fn))]
+    roles = {}
+    for identifier, fn in assigned:
+        roles.setdefault(_stack_role(fn), identifier)
     dispatch = wrapper.dispatch_function
     operand = name(dispatch.args[1]) if len(dispatch.args) > 1 else None
     arguments = name(wrapper.interpreter.args[2]) if len(wrapper.interpreter.args) > 2 else None
@@ -108,23 +173,23 @@ def _derive_helpers(wrapper):
                         pc = name(target)
                     elif constant_pool is None:
                         constant_pool = name(target)
-    return HandlerHelpers(pushes[0] if pushes else None,
-                          pops[0] if pops else None,
-                          peeks[0] if peeks else None,
-                          operand, pc, constant_pool, scope_values_field, arguments)
+    return HandlerHelpers(roles.get('push'), roles.get('pop'), roles.get('peek'),
+                          operand, pc, constant_pool, scope_values_field, arguments,
+                          _operator_tables(wrapper.body))
 
 
 def _operator(node):
     return _BINARY.get(type(node).__name__)
 
 
-def _push_expressions(body, helper):
+def _push_expressions(body, helpers):
+    helper = helpers.push
     if helper is None:
         return []
     result = []
     for node in walk(body):
         if isinstance(node, n.Call) and name(node.func) == helper and node.args:
-            result.append(node.args[0])
+            result.append(_resolve_operator(node.args[0], helpers.operators))
     return result
 
 
@@ -292,8 +357,13 @@ def call_modes(wrapper):
 def classify(body, helpers: HandlerHelpers):
     """Name a handler from its stack effects and output expression, not local names."""
     nodes = list(walk(body))
-    pushes = _push_expressions(body, helpers.push)
+    pushes = _push_expressions(body, helpers)
     text = source(body)
+
+    # Unresolved numeric operator calls must not fall through to tuple unwrapping.
+    if any(isinstance(item, n.Call) and isinstance(item.func, n.Index)
+           and isinstance(item.func.idx, n.Number) for item in pushes):
+        return 'UNCLASSIFIED'
 
     if '.iterator' in text and '.control' in text:
         return 'ITERATOR_NEXT'
@@ -492,12 +562,12 @@ def analyze_handler(body, helpers: HandlerHelpers):
     branch_when = None
 
     if operation.endswith('_CONST'):
-        expression = next((_expression(item)[0] for item in _push_expressions(body, helpers.push)
+        expression = next((_expression(item)[0] for item in _push_expressions(body, helpers)
                            if _expression(item)[1] is not None), None)
         operand_mode = _binary_operand_mode(body, expression, helpers) if expression else 'constant'
     elif operation in {'ADD', 'SUB', 'MUL', 'DIV', 'FLOOR_DIV', 'MOD', 'POW', 'CONCAT',
                        'EQ', 'NE', 'LT', 'LE', 'GT', 'GE'}:
-        expression = next((_expression(item)[0] for item in _push_expressions(body, helpers.push)
+        expression = next((_expression(item)[0] for item in _push_expressions(body, helpers)
                            if _expression(item)[1] is not None), None)
         operand_mode = _binary_operand_mode(body, expression, helpers) if expression else None
     elif operation in {'LOAD_CONSTANT'}:
@@ -507,7 +577,7 @@ def analyze_handler(body, helpers: HandlerHelpers):
     elif operation == 'LOAD_CHILD_CLOSURE':
         operand_mode = 'child-prototype'
     elif operation == 'TABLE_GET':
-        expression = _push_expressions(body, helpers.push)
+        expression = _push_expressions(body, helpers)
         key = expression[0].idx if expression and type(expression[0]).__name__ == 'Index' else None
         if type(key).__name__ == 'Index' and name(key.value) == helpers.constant_pool:
             operand_mode = 'constant-key'

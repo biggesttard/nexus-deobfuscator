@@ -84,6 +84,8 @@ The [outputs directory](outputs) contains the recovered Luau for all five sample
 
 ### NexusServices v4.3
 
+The decompiler supports both direct operators and VM handlers that call numbered entries in operator tables. It reads the operator definitions from each wrapper, so the slot numbers can vary. Stack helpers can use extra parameters as temporary variables.
+
 Both v4.3 examples use a table factory with six uncompressed payload copies. The parser handles local variables annotated with `number` or `boolean`, binary literals, and underscores in integer literals.
 
 | Example | Protected Lua | Recovered Luau | Selected variant (zero-based) |
@@ -176,7 +178,7 @@ The deobfuscator runs a 7-stage static pipeline, with no interpreter and no gues
 
 3. **Payload Decoding** (`decoder.py`, `container.py`): Runs base-85, optional Zstandard decompression, the arithmetic byte transforms, and the inverse permutation. It then parses the checked binary container: five checksummed sections per prototype, constants, nested prototypes, and per-instruction guards. It also handles the producer-compatibility numeric mode some builds need (signed 32-bit products with a truncating remainder).
 
-4. **Bytecode Recovery** (`handlers.py`, `disassembler.py`, `stack.py`): Classifies each randomised VM handler from its own code: operation, stack effect, operand mode, branch polarity, and method-call/multi-return flags. It then decodes the per-PC opcode formula and verifies that stack heights agree on every edge.
+4. **Bytecode Recovery** (`handlers.py`, `disassembler.py`, `stack.py`) identifies each handler's operation, stack effect, operand mode, branch polarity, and call flags. For table-based operators it checks that a helper returns a single supported expression with its operands in parameter order. It then decodes the per-PC opcode formula and checks stack heights along control-flow edges.
 
 5. **Control-Flow Structuring** (`flow.py`, `decompiler.py`): Folds the obfuscator's opaque predicates (`PUSH_TRUE; CJUMP`, constant arithmetic), builds basic blocks, dominators and natural loops, and uses post-dominators to place joins. The result is `if`/`elseif`/`else`, `while`, `repeat`, numeric and generic `for`, `break`, and short-circuit `and`/`or` with merged compound conditions.
 
