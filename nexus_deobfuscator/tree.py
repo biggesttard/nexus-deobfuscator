@@ -525,15 +525,16 @@ def _strip(expr):
 
 
 def simplify_not(expr, condition=False):
-    """Collapse ``not not x`` where it cannot change the result."""
-    while (isinstance(expr, Un) and expr.op == 'not'
-           and isinstance(expr.operand, Un) and expr.operand.op == 'not'
-           and expr.operand.bound is None):
-        inner = expr.operand.operand
-        if condition or is_boolean_valued(inner):
-            expr = inner
-        else:
-            break
+    """Collapse ``not not x`` where it cannot change the result, and fold Boolean literals."""
+    while isinstance(expr, Un) and expr.op == 'not' and expr.bound is None:
+        operand = expr.operand
+        if isinstance(operand, Lit) and isinstance(operand.value, bool):
+            return Lit(not operand.value)
+        if (isinstance(operand, Un) and operand.op == 'not' and operand.bound is None
+                and (condition or is_boolean_valued(operand.operand))):
+            expr = operand.operand
+            continue
+        break
     return expr
 
 

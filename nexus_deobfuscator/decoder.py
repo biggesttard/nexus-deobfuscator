@@ -19,6 +19,7 @@ import hashlib
 import zlib
 import zstandard
 from .errors import RecoveryError
+from .remote_key import apply_key, normalize_key
 from .wrapper import U32, Wrapper
 
 MAX_PAYLOAD = 16 * 1024 * 1024
@@ -59,11 +60,11 @@ def base85(text, alphabet):
     return bytes(result[4:4 + size])
 
 
-def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
-    return decode_with_root(wrapper, variant, numeric_mode=numeric_mode)[0]
+def decode(wrapper: Wrapper, variant=0, *, numeric_mode='auto', key=None):
+    return decode_with_root(wrapper, variant, numeric_mode=numeric_mode, key=key)[0]
 
 
-def decode_with_root(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
+def decode_with_root(wrapper: Wrapper, variant=0, *, numeric_mode='auto', key=None):
     """Return the decoded payload and any strictly validated tree from mode selection."""
     if variant not in range(len(wrapper.payloads)):
         raise RecoveryError(f"Payload variant must be between 0 and {len(wrapper.payloads) - 1}")
@@ -75,7 +76,10 @@ def decode_with_root(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
         result.stages[label] = {'length': len(blob), 'sha256': hashlib.sha256(blob).hexdigest()}
         return blob
 
-    blob = stage('base85', base85(wrapper.payloads[variant], wrapper.alphabet))
+    if wrapper.transport == 'buffer':
+        blob = stage('buffer', wrapper.payloads[variant])
+    else:
+        blob = stage('base85', base85(wrapper.payloads[variant], wrapper.alphabet))
     if blob.startswith(zstandard.FRAME_HEADER):
         try:
             # Streaming caps allocation even when the frame omits its decompressed size.
@@ -86,6 +90,11 @@ def decode_with_root(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
         except zstandard.ZstdError as exc:
             raise RecoveryError(f'Zstandard decoding failed: {exc}') from exc
         stage('zstandard', blob)
+    if wrapper.key_step:
+        if key is None:
+            raise RecoveryError(f'Payload requires the remote key from {wrapper.key_url}; '
+                                'supply it with --key HEX or --fetch-key')
+        blob = stage('remote_key', apply_key(blob, normalize_key(key), wrapper.key_step))
     for index, transform in enumerate(wrapper.before):
         blob = stage(f'pre_{index}', transform.apply(blob))
     if not blob or len(blob) != wrapper.lengths[variant]:
@@ -99,6 +108,8 @@ def decode_with_root(wrapper: Wrapper, variant=0, *, numeric_mode='auto'):
     integrity = wrapper.integrity_seed
     for _ in range(12):
         integrity = (integrity * wrapper.integrity_multiplier + 1) % U32
+    for value in wrapper.integrity_bytes:
+        integrity = (integrity * wrapper.integrity_byte_multiplier + value) % U32
     state = (wrapper.seeds[variant] + integrity) % U32
     stream = bytearray(len(blob))
     for index, value in enumerate(blob):

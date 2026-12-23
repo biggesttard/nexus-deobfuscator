@@ -80,7 +80,7 @@ onofButton.MouseButton1Down:connect(function()
 
 (`Duration = 5` outside the table is a bug in the original script, reproduced faithfully.)
 
-The [outputs directory](outputs) contains the recovered Luau for all five samples.
+The [outputs directory](outputs) contains the recovered Luau for all samples.
 
 ### NexusServices v4.3
 
@@ -112,6 +112,31 @@ end)
 
 print("this still runs")
 ```
+
+### Remote-key builds
+
+Newer v4.3 wrappers change the transport and add a gate before decoding:
+
+- The payload is a raw `buffer` built from a `u32` table (with trailing `writeu8` bytes), read with `buffer.tostring`; there is no base-85 stage.
+- A 34-byte string is mixed into the integrity value after the 12 environment probes and before the stream seed is derived.
+- The loader requests a 32-character hex key from a per-script URL such as `https://obfuscating.lol/k?b=<id>` and subtracts a rolling mask from the payload before the two pre-permutation transforms. The mask step is randomized per build (`31` and `237` in the samples). Without the key the Adler-32 check fails and the loader returns an empty result.
+
+Because decoding is static by default, the key must be supplied with `--key HEX` or fetched explicitly with `--fetch-key`. Fetching performs the same plain HTTPS GET the wrapper performs at load time; nothing from the script is executed. The wrapper's `inspect` report includes `remote_key_required`, `remote_key_url` and `remote_key_step`.
+
+| Example | Protected Lua | Recovered Luau | Key | Step |
+|---|---|---|---|---|
+| Anti-tamper check | [Input](samples/nexus_remote_key.lua) | [Output](outputs/nexus_remote_key.luau) | `95786e11d5cb20eea98c97be570fc4eb` | 31 |
+| Anti-tamper check, other URL | [Input](samples/nexus_remote_key_alt.lua) | [Output](outputs/nexus_remote_key_alt.luau) | `5ba43ee29b3f600eeddb37cffed4a8b4` | 237 |
+
+Both samples protect the same script; the second uses a different key endpoint and step, and both recover to identical Luau.
+
+```sh
+python -m nexus_deobfuscator decompile samples/nexus_remote_key.lua \
+    --key 95786e11d5cb20eea98c97be570fc4eb --strict -o remote_key.luau
+python -m nexus_deobfuscator decompile samples/nexus_remote_key_alt.lua --fetch-key --strict -o alt.luau
+```
+
+The recovered script is an environment check: it validates Roblox service methods, primitive constructors and global function identity, and spins in a loop when a check fails.
 
 ---
 
@@ -176,7 +201,7 @@ The deobfuscator runs a 7-stage static pipeline, with no interpreter and no gues
 
 2. **Fingerprint Resolution** (`variant.py`): A wrapper can ship multiple payload copies that pass every checksum. Only one is genuine. The others are decoys with string constants sabotaged one character at a time (`"Hvmanoid"`, `"RunSerwice"`, `" Instance"`). At load time the wrapper hashes 12 environment probes into an index. This stage evaluates that hash statically, so the decoder always picks the copy a real client would run.
 
-3. **Payload Decoding** (`decoder.py`, `container.py`): Runs base-85, optional Zstandard decompression, the arithmetic byte transforms, and the inverse permutation. It then parses the checked binary container: five checksummed sections per prototype, constants, nested prototypes, and per-instruction guards. It also handles the producer-compatibility numeric mode some builds need (signed 32-bit products with a truncating remainder).
+3. **Payload Decoding** (`decoder.py`, `container.py`, `remote_key.py`): Runs base-85 or raw-buffer transport, optional Zstandard decompression, the opt-in remote-key mask, the arithmetic byte transforms, and the inverse permutation. It then parses the checked binary container: five checksummed sections per prototype, constants, nested prototypes, and per-instruction guards. It also handles the producer-compatibility numeric mode some builds need (signed 32-bit products with a truncating remainder).
 
 4. **Bytecode Recovery** (`handlers.py`, `disassembler.py`, `stack.py`) identifies each handler's operation, stack effect, operand mode, branch polarity, and call flags. For table-based operators it checks that a helper returns a single supported expression with its operands in parameter order. It then decodes the per-PC opcode formula and checks stack heights along control-flow edges.
 
@@ -212,11 +237,15 @@ pip install -e ".[verify]"  # adds lupa for the verify command
 # Deobfuscate to Roblox Luau
 nexus-deobfuscator decompile obfuscated.lua -o clean.luau
 
+# Newer builds gate the payload on a remote key
+nexus-deobfuscator decompile obfuscated.lua --key 95786e11d5cb20eea98c97be570fc4eb -o clean.luau
+nexus-deobfuscator decompile obfuscated.lua --fetch-key -o clean.luau
+
 # Plain Lua 5.2+ instead
 nexus-deobfuscator decompile obfuscated.lua --dialect lua -o clean.lua
 
 # Check the output behaves like the literal translation
-nexus-deobfuscator verify obfuscated.lua
+nexus-deobfuscator verify obfuscated.lua --key 95786e11d5cb20eea98c97be570fc4eb
 
 # Wrapper metadata, including which payload copy is genuine
 nexus-deobfuscator inspect obfuscated.lua
@@ -249,6 +278,8 @@ nexus-deobfuscator disassemble obfuscated.lua -o listing.txt
 | `--fallback` | Annotated low-level instruction listing |
 | `--variant INDEX` | Force a zero-based payload copy (default: the genuine one from the fingerprint) |
 | `--salvage` | Continue past section checksum mismatches |
+| `--key <hex>` | Remote key for wrappers that require one (`32+` hex characters) |
+| `--fetch-key` | Fetch the remote key from the URL embedded in the wrapper (one HTTPS GET) |
 | `--budget <n>` | Lua instruction budget per `verify` run (minimum 1,000, rounded down to a multiple of 1,000) |
 
 ---
@@ -263,11 +294,13 @@ from nexus_deobfuscator.container import parse_container
 from nexus_deobfuscator.decompiler import render_structured
 
 wrapper = extract(Path("obfuscated.lua").read_text(encoding="utf-8"))
-decoded = decode(wrapper, wrapper.genuine_variant)
+decoded = decode(wrapper, wrapper.genuine_variant, key="95786e11d5cb20eea98c97be570fc4eb")
 root = parse_container(decoded.data, wrapper)
 
 print(render_structured(root, wrapper, dialect="luau"))
 ```
+
+`key` is optional and only needed when `wrapper.key_step` is non-zero. It accepts a hex string or 16 raw bytes; `nexus_deobfuscator.remote_key.fetch_key(wrapper.key_url)` retrieves it from the wrapper's URL.
 
 ---
 
@@ -278,7 +311,7 @@ pip install -e ".[test]"
 pytest
 ```
 
-GitHub Actions runs the suite on pushes to `main` and on pull requests. For each v4.3 sample, the tests validate all six payload copies, check the selected variant, and compare the recovered source with the checked-in Luau file. The suite also covers all three copies of each earlier sample, malformed varints, stack analysis, synthetic VM programs, CLI round trips, and differential runs of the three original samples in Lua. A full run takes a few minutes.
+GitHub Actions runs the suite on pushes to `main` and on pull requests. For each v4.3 sample, the tests validate all payload copies, check the selected variant, and compare the recovered source with the checked-in Luau file. Remote-key samples are decoded with fixed keys so the suite makes no network requests. The suite also covers all three copies of each earlier sample, malformed varints, stack analysis, synthetic VM programs, CLI round trips, and differential runs of the three original samples in Lua. A full run takes a few minutes.
 
 ### Large v4.3 files
 
@@ -296,7 +329,8 @@ nexus_deobfuscator/
 
   wrapper.py        1. Wrapper extraction (alphabet, seeds, keys, handlers)
   variant.py        2. Genuine payload copy selection (environment fingerprint)
-  decoder.py        3. Payload decoding (base-85, Zstandard, transforms)
+  decoder.py        3. Payload decoding (base-85/buffer, Zstandard, transforms, remote key)
+  remote_key.py     3. Remote-key masking and opt-in HTTPS key fetch
   container.py      3. Checked container and prototype parser
   handlers.py       4. Handler classification, call-mode detection
   stack.py          4. Stack-height dataflow
@@ -327,6 +361,7 @@ tests/              pytest suite
 
 - **Size limits apply to individual payloads.** The wrapper can exceed 16 MiB because it stores multiple copies. Each decoded transport payload and its decompressed data are limited to 16 MiB. The container reader also limits the program to 3 million instructions, 100,000 prototypes and 100 levels of child nesting. Available memory and expression depth can impose lower limits.
 
+- **Some builds require a remote key.** Newer v4.3 wrappers embed a key URL and fail their payload checksum without the key. Supply it with `--key` or opt in to a network fetch with `--fetch-key`; static decoding otherwise never touches the network.
 - **Names, comments and formatting are gone.** The obfuscator erases them, so variables get generated names (`v12`, `arg2`) unless context gives a better one, such as `GetService("Players")` → `Players`.
 - **Irreducible control flow is not structured.** If a function can't be expressed with `if`/`while`/`for`, `decompile` falls back to the literal translation for that output and prints a note on stderr. Pass `--strict` to make that an error instead.
 - **Built against the NexusServices wrapper family in [`samples/`](samples).** Other versions of the obfuscator may change the wrapper layout. Unknown handlers or structures are reported as errors, never silently skipped or guessed.

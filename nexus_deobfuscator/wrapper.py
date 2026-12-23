@@ -114,6 +114,16 @@ class Wrapper:
     body: list = field(repr=False)
     # Payload copy a genuine environment loads; others are decoys (see variant.py).
     genuine_variant: int | None = None
+    # Later v4.3 builds mix a byte string into the integrity value after the probes.
+    integrity_bytes: bytes = b''
+    integrity_byte_multiplier: int = 0
+    # Newer builds gate the payload on a key fetched from this URL at load time.
+    key_url: str = ''
+    key_step: int = 0
+
+    @property
+    def transport(self):
+        return 'buffer' if self.payloads and isinstance(self.payloads[0], bytes) else 'base85'
 
 
 def transform_locals(body, pos, state):
@@ -235,6 +245,186 @@ def uses_fixed_multiplier(function, multiplier):
     return has_byte_shift and has_unpositioned_subtraction
 
 
+def _string_bytes(node):
+    """Bytes of a short literal from its raw spelling (decimal escapes included)."""
+    raw = node.raw
+    out = bytearray()
+    index = 0
+    while index < len(raw):
+        ch = raw[index]
+        if ch != '\\':
+            out.extend(ch.encode('utf-8'))
+            index += 1
+            continue
+        digits = re.match(r'\d{1,3}', raw[index + 1:])
+        if digits:
+            value = int(digits[0])
+            if value > 255:
+                raise RecoveryError('Invalid decimal string escape')
+            out.append(value)
+            index += 1 + len(digits[0])
+            continue
+        escape = raw[index + 1:index + 2]
+        simple = {'n': 10, 't': 9, 'r': 13, 'a': 7, 'b': 8, 'f': 12, 'v': 11,
+                  '\\': 92, '"': 34, "'": 39}
+        if escape not in simple:
+            raise RecoveryError(f'Unsupported string escape \\{escape}')
+        out.append(simple[escape])
+        index += 2
+    return bytes(out)
+
+
+def _is_payload_table(x):
+    return (isinstance(x, n.LocalAssign) and x.values
+            and isinstance(x.values[0], n.Table) and len(x.values[0].fields) > 0
+            and all(isinstance(f.value, n.String) and len(f.value.s) > 1000 for f in x.values[0].fields))
+
+
+def _integrity_string_loop(loop, strings):
+    """Match ``for i=1,#S do A=(A*M+S:byte(i))%4294967296 end``."""
+    if not (isinstance(loop, n.Fornum) and len(loop.body.body) == 1
+            and isinstance(loop.start, n.Number) and loop.start.n == 1
+            and type(loop.stop).__name__ == 'ULengthOP' and name(loop.stop.operand) in strings
+            and (loop.step in (None, 1) or (isinstance(loop.step, n.Number) and loop.step.n == 1))):
+        return None
+    update = loop.body.body[0]
+    data = strings[name(loop.stop.operand)]
+    if not (isinstance(update, n.Assign) and len(update.targets) == len(update.values) == 1):
+        return None
+    state, expression = name(update.targets[0]), update.values[0]
+    index = name(loop.target)
+    if not (type(expression).__name__ == 'ModOp' and type(expression.left).__name__ == 'AddOp'):
+        return None
+    read = expression.left.right
+    if not (isinstance(read, n.Invoke) and name(read.func) == 'byte'
+            and name(read.source) == name(loop.stop.operand)
+            and len(read.args) == 1 and name(read.args[0]) == index):
+        return None
+    product = expression.left.left
+    if not (type(product).__name__ == 'MultOp' and name(product.left) == state):
+        return None
+    if integer(expression.right) != U32:
+        return None
+    return data, integer(product.right)
+
+
+def _selector_equality(test, selector):
+    """Recognise ``sel == V`` and the opaque ``(sel*K+C)//K == V`` with 0 <= C < K."""
+    left, right = test.left, test.right
+    if isinstance(left, n.Number) and not isinstance(right, n.Number):
+        left, right = right, left
+    if not isinstance(right, n.Number):
+        return None
+    if name(left) == selector:
+        return integer(right)
+    if type(left).__name__ == 'FloorDivOp' and type(left.left).__name__ == 'AddOp':
+        product = left.left.left
+        if type(product).__name__ == 'MultOp' and name(product.left) == selector:
+            try:
+                k, c, divisor = integer(product.right), integer(left.left.right), integer(left.right)
+            except RecoveryError:
+                return None
+            if k == divisor and k > 0 and 0 <= c < k:
+                return integer(right)
+    return None
+
+
+def _unwrap_do(block):
+    """Strip ``do ... end`` blocks that make up a whole handler body."""
+    while len(block.body) == 1 and isinstance(block.body[0], n.Do):
+        block = block.body[0].body
+    return block
+
+
+_KEY_URL = re.compile(r'https?://[^/\s]+/k\?b=[A-Za-z0-9]+')
+
+
+def _key_url_in(node):
+    """Return the key-endpoint URL from a fetch block, if one is present."""
+    for part in walk(node):
+        if isinstance(part, n.String):
+            try:
+                text = part.s.decode('utf-8')
+            except UnicodeDecodeError:
+                continue
+            if _KEY_URL.fullmatch(text):
+                return text
+    return None
+
+
+def _key_condition(node):
+    """Match ``if K and #K >= 32 then ... end``; return (key name, body)."""
+    if not isinstance(node, n.If):
+        return None
+    match = re.fullmatch(r'(\w+) and #\1 >= (\d+)', source(node.test))
+    if not match or int(match[2]) < 32:
+        return None
+    return match[1], node.body
+
+
+def _remote_key_step(block, key_var):
+    """Read the per-byte mask step from a recognised remote-key application block.
+
+    Layout:
+      for i = 1, 16 do K[i] = tonumber(S:sub((i-1)*2+1, (i-1)*2+2), 16) or 0 end
+      for i = 1, #P do
+        local M = (K[((i-1)%16)+1] + ((i-1)*STEP)%256) % 256
+        P[i] = string.char((P:byte(i) - M) % 256)
+      end
+    """
+    loops = [x for x in block.body if isinstance(x, n.Fornum)]
+    if len(loops) != 2:
+        raise RecoveryError('Unsupported remote key block')
+    fill, apply_loop = loops
+    fill_text = source(fill.body)
+    if not (isinstance(fill.start, n.Number) and fill.start.n == 1
+            and isinstance(fill.stop, n.Number) and fill.stop.n == 16
+            and f'{key_var}:sub(' in fill_text and 'tonumber(' in fill_text
+            and re.search(r',\s*16\s*\)', fill_text)):
+        raise RecoveryError('Unsupported remote key hex decoding')
+    stop = apply_loop.stop
+    if not (isinstance(apply_loop.start, n.Number) and apply_loop.start.n == 1
+            and type(stop).__name__ == 'ULengthOP'):
+        raise RecoveryError('Unsupported remote key application loop')
+    payload = name(stop.operand)
+    index = name(apply_loop.target)
+    apply_text = source(apply_loop.body)
+    if not re.search(r'\(\s*\(\s*' + re.escape(index) + r'\s*-\s*1\s*\)\s*%\s*16\s*\)\s*\+\s*1',
+                     apply_text):
+        raise RecoveryError('Unsupported remote key mask indexing')
+    if not re.search(re.escape(payload) + r':byte\(\s*' + re.escape(index) + r'\s*\)\s*-\s*\w+',
+                     apply_text):
+        raise RecoveryError('Unsupported remote key application')
+    for part in walk(apply_loop.body):
+        if (type(part).__name__ == 'ModOp' and isinstance(part.right, n.Number)
+                and part.right.n == 256 and type(part.left).__name__ == 'MultOp'):
+            factor = part.left
+            offset = factor.left
+            if (type(offset).__name__ == 'SubOp' and name(offset.left) == index
+                    and isinstance(offset.right, n.Number) and offset.right.n == 1
+                    and isinstance(factor.right, n.Number) and 0 < factor.right.n < 256):
+                return factor.right.n
+    raise RecoveryError('Unsupported remote key mask step')
+
+
+def _remote_key(body, payload_at, transforms_at):
+    """Find the optional remote-key fetch and application before the transforms."""
+    url = None
+    step = None
+    for statement in body[payload_at:transforms_at]:
+        if url is None:
+            url = _key_url_in(statement)
+        condition = _key_condition(statement)
+        if condition:
+            step = _remote_key_step(condition[1], condition[0])
+            break
+    if url is not None and step is None:
+        raise RecoveryError('Remote key URL without a recognised key check')
+    if url is None and step is not None:
+        raise RecoveryError('Remote key check without a fetch URL')
+    return url or '', step or 0
+
+
 def extract(text):
     literals = {}
     normalized = normalize_luau(text, literals=literals)
@@ -242,28 +432,57 @@ def extract(text):
     if literals:
         for node in walk(tree):
             if isinstance(node, n.String) and node.raw in literals:
-                node.raw = literals[node.raw]
-                node.s = node.raw.encode('ascii')
+                value = literals[node.raw]
+                if isinstance(value, bytes):
+                    # A payload buffer: keep the placeholder spelling, expose the bytes.
+                    node.s = value
+                    node.buffer = True
+                else:
+                    node.raw = value
+                    node.s = node.raw.encode('ascii')
     try:
         outer = tree.body.body[0].values[0]
         loader = outer.func
         if isinstance(outer, n.Invoke):
             factory = next(f.value for f in outer.source.fields if name(f.key) == name(outer.func))
             loader = factory.body.body[-1].values[0]
-        main = next(x.values[0] for x in loader.body.body
-                    if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.AnonymousFunction))
+        main = next(x.values[0] for x in walk(loader.body)
+                    if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.AnonymousFunction)
+                    and any(_is_payload_table(y) for y in x.values[0].body.body))
         body = main.body.body
-        payload_at = next(i for i, x in enumerate(body) if isinstance(x, n.LocalAssign) and x.values
-                          and isinstance(x.values[0], n.Table) and len(x.values[0].fields) > 0
-                          and all(isinstance(f.value, n.String) and len(f.value.s) > 1000 for f in x.values[0].fields))
-        payloads = [f.value.raw if f.value.raw.isascii() and '\\' not in f.value.raw
-                    else f.value.s.decode('ascii') for f in body[payload_at].values[0].fields]
+        payload_at = next(i for i, x in enumerate(body) if _is_payload_table(x))
+        fields = body[payload_at].values[0].fields
+        buffers = [getattr(f.value, 'buffer', False) for f in fields]
+        if any(buffers) and not all(buffers):
+            raise RecoveryError('Mixed buffer and string payload copies')
+        if all(buffers):
+            # Raw bytes read with buffer.tostring; there is no base-85 stage.
+            if 'buffer.tostring' not in source(main):
+                raise RecoveryError('Payload buffers without a buffer.tostring reader')
+            payloads = [f.value.s for f in fields]
+        else:
+            payloads = [f.value.raw if f.value.raw.isascii() and '\\' not in f.value.raw
+                        else f.value.s.decode('ascii') for f in fields]
         metadata = [table_numbers(x.values[0]) for x in body[payload_at + 1:payload_at + 6]]
         if any(len(row) != len(payloads) for row in metadata):
             raise RecoveryError("Payload metadata length mismatch")
-        alphabet = body[payload_at + 6].values[0].s.decode('ascii')
-        if len(alphabet) != 85 or len(set(alphabet)) != 85:
+        # Later builds put a byte string between the metadata and the alphabet. The
+        # integrity loop that reads it is matched below.
+        strings = []
+        for x in body[payload_at + 6:payload_at + 8]:
+            if not (isinstance(x, n.LocalAssign) and len(x.values) == 1 and isinstance(x.values[0], n.String)):
+                break
+            strings.append((name(x.targets[0]), _string_bytes(x.values[0])))
+        alphabets = [value for _, value in strings if len(value) == 85 and len(set(value)) == 85]
+        if len(alphabets) != 1:
             raise RecoveryError('Transport alphabet must contain 85 distinct characters')
+        alphabet = alphabets[0].decode('latin-1')
+        extra_strings = {key: value for key, value in strings if value is not alphabets[0]}
+        transform_nodes = [i for i, x in enumerate(body)
+                           if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.Call)
+                           and isinstance(x.values[0].func, n.AnonymousFunction)]
+        transforms_at = transform_nodes[0] if transform_nodes else len(body)
+        key_url, key_step = _remote_key(body, payload_at, transforms_at)
         transforms = [extract_pre(x.values[0].func) for x in body
                       if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.Call)
                       and isinstance(x.values[0].func, n.AnonymousFunction)]
@@ -276,6 +495,16 @@ def extract(text):
         env_fn = next(x for x in body[env_at].body.body if isinstance(x, n.LocalFunction))
         integrity_mul = integer(env_fn.body.body[0].values[0].left.left.right)
         stream_at = next(i for i in range(env_at, len(body)) if isinstance(body[i], n.Fornum))
+        integrity_bytes = b''
+        integrity_byte_multiplier = integrity_mul
+        if extra_strings:
+            # for i=1,#S do A=(A*M+S:byte(i))%2^32 end  -- mixes S into the integrity value.
+            loop = body[stream_at]
+            mixed = _integrity_string_loop(loop, extra_strings)
+            if mixed is None:
+                raise RecoveryError('Unrecognised use of the loader byte string')
+            integrity_bytes, integrity_byte_multiplier = mixed
+            stream_at = next(i for i in range(stream_at + 1, len(body)) if isinstance(body[i], n.Fornum))
         stream = body[stream_at]
         state = name(stream.body.body[0].targets[0])
         stream_mul, stream_inc = affine(stream.body.body[0].values[0], state)
@@ -324,8 +553,12 @@ def extract(text):
         selector = name(dispatch.body.body[0].targets[0])
         handlers = {}
         for x in walk(dispatch):
-            if isinstance(x, (n.If, n.ElseIf)) and type(x.test).__name__ == 'EqToOp' and name(x.test.left) == selector:
-                handlers[integer(x.test.right)] = x.body
+            if isinstance(x, (n.If, n.ElseIf)) and type(x.test).__name__ == 'EqToOp':
+                value = _selector_equality(x.test, selector)
+                if value is not None:
+                    if value in handlers:
+                        raise RecoveryError(f'Duplicate handler selector {value}')
+                    handlers[value] = _unwrap_do(x.body)
         # Identify the key-dependent string cipher by its fixed rolling multiplier.
         constant_fn = next(x for x in body if isinstance(x, n.LocalFunction) and len(x.args) == 3
                            and uses_fixed_multiplier(x, 65599))
@@ -343,7 +576,9 @@ def extract(text):
                        stream_mul, stream_inc, numeric_arg % 256 + 1,
                        after, signature, roll_seed, roll_expected, constant_key, add, modulus,
                         header, pc_mul, dispatch, handlers, interpreter, body,
-                          genuine_variant(normalized, len(payloads)))
+                          genuine_variant(normalized, len(payloads)),
+                          integrity_bytes, integrity_byte_multiplier,
+                          key_url, key_step)
         return wrapper
     except (AttributeError, IndexError, StopIteration, TypeError) as exc:
         raise RecoveryError(f'Unsupported wrapper structure: {exc}') from exc

@@ -109,18 +109,67 @@ def parse(text):
 
 
 # Match literals and comments first so encoded data stays byte-identical.
+_INT = r'(?:0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)'
+# v4.3 builds ship each payload copy as a buffer filled from a u32 array:
+#   (function() local a={...} local b=buffer.create(N)
+#    for i=1,#a do buffer.writeu32(b,(i-1)*4,a[i]) end
+#    buffer.writeu8(b,K,V) ... return b end)()
+_BUFFER = (
+    r'(?P<buffer>\(\s*function\s*\(\s*\)\s*local\s+(?P<b_words>[a-zA-Z_]\w*)\s*=\s*\{(?P<b_list>[\s\w,;]*)\}'
+    r'\s*;?\s*local\s+(?P<b_buf>[a-zA-Z_]\w*)\s*=\s*buffer\.create\(\s*(?P<b_size>' + _INT + r')\s*\)\s*;?'
+    r'\s*for\s+(?P<b_i>[a-zA-Z_]\w*)\s*=\s*(?P<b_first>' + _INT + r')\s*,\s*(?P<b_last>' + _INT + r')\s*do'
+    r'\s*buffer\.writeu32\(\s*(?P=b_buf)\s*,\s*\(\s*(?P=b_i)\s*-\s*(?P<b_base>' + _INT + r')\s*\)'
+    r'\s*\*\s*(?P<b_width>' + _INT + r')\s*,\s*(?P=b_words)\s*\[\s*(?P=b_i)\s*\]\s*\)\s*;?\s*end\s*;?'
+    r'(?P<b_tail>(?:\s*buffer\.writeu8\(\s*(?P=b_buf)\s*,\s*' + _INT + r'\s*,\s*' + _INT + r'\s*\)\s*;?)*)'
+    r'\s*return\s+(?P=b_buf)\s*;?\s*end\s*\)\s*\(\s*\))'
+)
 _LUA_TOKENS = re.compile(
     r"""(?:--)?\[(=*)\[.*?\]\1\]|--[^\r\n]*|"(?:\\.|[^"\\]++)*"|'(?:\\.|[^'\\]++)*'"""
-    r'|(?P<typed>local\s+\w+)\s*:\s*(?:number|boolean)(?=\s*=)'
+    r'|' + _BUFFER +
+    r'|(?P<typed>local\s+\w+)\s*:\s*(?:number|boolean|string|any)\??(?=\s*=)'
     r'|local\s+type\b|(?P<alias>type\s+[a-zA-Z_]\w*\s*=\s*(?:number|boolean|string)\b)'
     r'(?=\s*(?:[a-zA-Z_;]|\Z))'
-    r'|[a-zA-Z_]\w*|(?P<number>0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)',
+    r'|[a-zA-Z_]\w*|(?P<number>' + _INT + r')',
     re.S,
 )
 
 
+def _lua_int(token):
+    token = token.replace('_', '')
+    return int(token, 0) if token.lower().startswith(('0x', '0b')) else int(token)
+
+
+def _buffer_bytes(match):
+    """Evaluate one recognised buffer constructor; reject any other layout."""
+    try:
+        words = [_lua_int(x) for x in re.split(r'[\s,;]+', match['b_list'].strip()) if x]
+        size = _lua_int(match['b_size'])
+        first, last = _lua_int(match['b_first']), _lua_int(match['b_last'])
+        base, width = _lua_int(match['b_base']), _lua_int(match['b_width'])
+        tail = [tuple(map(_lua_int, x)) for x in re.findall(
+            r'writeu8\(\s*\w+\s*,\s*(' + _INT + r')\s*,\s*(' + _INT + r')\s*\)', match['b_tail'])]
+    except ValueError as exc:
+        raise RecoveryError('Invalid integer in payload buffer') from exc
+    if (first, base, width) != (1, 1, 4) or last != len(words) or len(words) * 4 > size:
+        raise RecoveryError('Unsupported payload buffer layout')
+    if size > 16 * 1024 * 1024 or any(not 0 <= x < 2**32 for x in words):
+        raise RecoveryError('Payload buffer out of range')
+    data = bytearray(size)
+    for index, word in enumerate(words):
+        data[index * 4:index * 4 + 4] = word.to_bytes(4, 'little')
+    for offset, value in tail:
+        if not 0 <= offset < size or not 0 <= value < 256:
+            raise RecoveryError('Payload buffer byte write out of range')
+        data[offset] = value
+    return bytes(data)
+
+
 def normalize_luau(text, *, literals=None):
-    """Normalize Luau integers, typed locals and primitive type aliases outside literals."""
+    """Normalize Luau integers, typed locals and primitive type aliases outside literals.
+
+    With ``literals``, large literals and payload buffers become placeholder
+    strings. The map holds the raw spelling of a string or the bytes of a buffer.
+    """
     # Keep large, unescaped ASCII strings out of ANTLR's per-character token
     # buffers. The caller restores them by raw spelling, never decoded value.
     prefix = '__nexus_literal_'
@@ -129,6 +178,13 @@ def normalize_luau(text, *, literals=None):
             prefix += '_'
 
     def replace(match):
+        if match['buffer']:
+            if literals is None:
+                # Normalize its tokens; skipping the '(' stops it matching itself.
+                return '(' + _LUA_TOKENS.sub(replace, match[0][1:])
+            key = prefix + str(len(literals))
+            literals[key] = _buffer_bytes(match)
+            return '"' + key + '"'
         if (literals is not None and match.end() - match.start() > 1002
                 and text[match.start()] in ('"', "'")):
             raw = text[match.start() + 1:match.end() - 1]
@@ -144,10 +200,7 @@ def normalize_luau(text, *, literals=None):
             return match['typed']
         if not match['number']:
             return match[0]
-        token = match[0].replace('_', '')
-        if token.lower().startswith(('0x', '0b')):
-            return str(int(token, 0))
-        return token
+        return str(_lua_int(match[0]))
 
     try:
         return _LUA_TOKENS.sub(replace, text)

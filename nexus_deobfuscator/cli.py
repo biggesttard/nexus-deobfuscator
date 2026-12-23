@@ -23,6 +23,7 @@ from .container import parse_container
 from .decoder import decode_with_root
 from .disassembler import disassemble, disassemble_json, low_level_fallback
 from .errors import RecoveryError
+from .remote_key import fetch_key
 from .wrapper import extract
 from .ir import program_ir
 from .handlers import bind_handlers
@@ -75,19 +76,41 @@ def _variant(wrapper, requested):
     return wrapper.genuine_variant
 
 
-def _recover(path, variant, *, salvage=False):
+def _resolve_key(wrapper, args):
+    """Resolve the optional remote key from --key or --fetch-key."""
+    requested = getattr(args, 'key', None)
+    fetch = getattr(args, 'fetch_key', False)
+    if fetch:
+        if not wrapper.key_url:
+            raise RecoveryError('Wrapper does not use a remote key')
+        fetched = fetch_key(wrapper.key_url)
+        print(f'nexus-deobfuscator: fetched remote key {fetched} from {wrapper.key_url}',
+              file=sys.stderr)
+        return fetched
+    return requested
+
+
+def _key_options(parser):
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument('--key', metavar='HEX',
+                       help='remote key for wrappers that require one (32+ hex characters)')
+    group.add_argument('--fetch-key', action='store_true',
+                       help='fetch the remote key from the URL embedded in the wrapper')
+
+
+def _recover(path, variant, *, salvage=False, key=None):
     wrapper = extract(_source(path))
-    decoded, root = decode_with_root(wrapper, _variant(wrapper, variant))
+    decoded, root = decode_with_root(wrapper, _variant(wrapper, variant), key=key)
     if root is None:
         root = parse_container(decoded.data, wrapper, strict_checksums=not salvage)
     return wrapper, decoded, root
 
 
-def _verify(args, root, wrapper):
+def _verify(args, root, wrapper, key):
     from .verifier import differential_check
     reference = render_lua(root, wrapper)
     # Structuring mutates nothing in the prototypes, but recover again to stay independent.
-    _, _, fresh = _recover(args.input, args.variant, salvage=args.salvage)
+    _, _, fresh = _recover(args.input, args.variant, salvage=args.salvage, key=key)
     candidate = render_structured(fresh, wrapper, dialect='lua')
     lines, failed = [], False
     reports = differential_check(reference, candidate, budget=args.budget, packed_reference=True)
@@ -119,6 +142,7 @@ def _parser():
     decode_parser.add_argument('-o', '--output', type=Path, required=True)
     decode_parser.add_argument('--strict-container', action='store_true',
                                help='do not write output if a section checksum fails')
+    _key_options(decode_parser)
 
     for command, help_text in [('disassemble', 'print checked bytecode with wrapper-derived handler names'),
                                ('decompile', 'emit readable structured Lua (if/while/for, named locals)'),
@@ -131,6 +155,7 @@ def _parser():
         item.add_argument('-o', '--output', type=Path)
         item.add_argument('--salvage', action='store_true',
                           help='continue past section checksum mismatches; guards remain strict')
+        _key_options(item)
         if command == 'disassemble':
             item.add_argument('--json', action='store_true')
             item.add_argument('--include-handlers', action='store_true')
@@ -168,6 +193,9 @@ def main(argv=None):
                 'permutation_addends': wrapper.permutation_addends,
                 'handler_count': len(wrapper.handlers),
                 'dispatch_add': wrapper.dispatch_add, 'dispatch_modulus': wrapper.dispatch_modulus,
+                'remote_key_required': bool(wrapper.key_step),
+                'remote_key_url': wrapper.key_url or None,
+                'remote_key_step': wrapper.key_step or None,
                 'notes': [
                     'Decoded payload variants are validated against container section checksums and instruction guards.',
                     'Handler labels are structural classifications, not a complete VM semantic specification.',
@@ -179,7 +207,8 @@ def main(argv=None):
         if args.command == 'decode':
             wrapper = extract(_source(args.input))
             args.variant = _variant(wrapper, args.variant)
-            decoded, root = decode_with_root(wrapper, args.variant)
+            key = _resolve_key(wrapper, args)
+            decoded, root = decode_with_root(wrapper, args.variant, key=key)
             validation_error = None
             try:
                 if root is None:
@@ -198,7 +227,9 @@ def main(argv=None):
                 print(f'diagnostic: {diagnostic}', file=sys.stderr)
             return 0
 
-        wrapper, decoded, root = _recover(args.input, args.variant, salvage=args.salvage)
+        key_flags = getattr(args, 'key', None) is not None or getattr(args, 'fetch_key', False)
+        key = _resolve_key(extract(_source(args.input)), args) if key_flags else None
+        wrapper, decoded, root = _recover(args.input, args.variant, salvage=args.salvage, key=key)
         if args.command == 'disassemble':
             content = disassemble_json(root, wrapper) if args.json else disassemble(
                 root, wrapper, include_handlers=args.include_handlers)
@@ -217,7 +248,7 @@ def main(argv=None):
                           'writing the literal translation instead', file=sys.stderr)
                     content = render_lua(root, wrapper)
         elif args.command == 'verify':
-            return _verify(args, root, wrapper)
+            return _verify(args, root, wrapper, key)
         else:
             bind_handlers(root, wrapper)
             content = json.dumps(program_ir(root), indent=2, ensure_ascii=False) + '\n'
