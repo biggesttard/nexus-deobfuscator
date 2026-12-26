@@ -2,6 +2,7 @@
 
 import io
 import json
+import re
 from pathlib import Path
 from urllib.error import URLError
 
@@ -13,8 +14,10 @@ from nexus_deobfuscator.decoder import decode
 from nexus_deobfuscator.decompiler import render_structured
 from nexus_deobfuscator.errors import RecoveryError
 from nexus_deobfuscator.handlers import _derive_helpers, analyze_handler, bind_handlers
-from nexus_deobfuscator.remote_key import apply_key, fetch_key, normalize_key
-from nexus_deobfuscator.wrapper import extract
+from nexus_deobfuscator.remote_key import (
+    MAX_RESPONSE, apply_key, apply_tail, fetch_key, normalize_key, tail_bytes)
+from nexus_deobfuscator.wrapper import _remote_key_tail, extract
+from nexus_deobfuscator.syntax import _lua_int, parse
 
 PROJECT = Path(__file__).parents[1]
 SAMPLES = {
@@ -95,6 +98,62 @@ def test_normalize_key_and_apply_key():
             apply_key(blob, bytes(16), bad_step)
 
 
+def test_tail_bytes_and_apply_tail():
+    assert tail_bytes('ab' * 16) == b''
+    assert tail_bytes(' ' + 'ab' * 16 + '0102ff\n') == b'\x01\x02\xff'
+    assert tail_bytes(bytes(range(20))) == bytes(range(16, 20))
+    with pytest.raises(RecoveryError, match='odd'):
+        tail_bytes('ab' * 16 + 'c')
+    assert apply_tail(b'abcdef', b'XY') == b'abcdXY'
+    assert apply_tail(b'abc', b'') == b'abc'
+    assert apply_tail(b'abc', b'WXYZ') == b'abc'
+
+
+TAIL_BLOCK = (
+    'local hs=gy:sub(33) if #hs>0 then local hr={} local cp=table.concat(hr) '
+    'if #cp<=#eq then eq=eq:sub(1,#eq-#cp)..cp end end')
+
+
+def test_remote_key_tail_detection():
+    assert _remote_key_tail(parse(TAIL_BLOCK).body, 'gy') is True
+    assert _remote_key_tail(parse('local hf={}').body, 'gy') is False
+    with pytest.raises(RecoveryError, match='payload tail'):
+        _remote_key_tail(parse(TAIL_BLOCK.replace('..cp', '..hs')).body, 'gy')
+
+
+def _newer_layout(name):
+    """Rewrite a sample to the newer layout: padded seeds and a server-side payload tail."""
+    text = (PROJECT / 'samples' / name).read_text(encoding='utf-8')
+    wrapper = extract(text)
+    assert not wrapper.key_tail
+    seed = wrapper.seeds[0]
+    text, count = re.subn(
+        r'(=\s*\{\s*)(0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)(\s*\})',
+        lambda m: f'{m[1]}{m[2]},12345{m[3]}' if _lua_int(m[2]) == seed else m[0], text)
+    assert count
+    return text, wrapper
+
+
+@pytest.mark.parametrize('name', SAMPLES)
+def test_padded_seed_table(name):
+    text, original = _newer_layout(name)
+    assert ',12345}' in text
+    assert extract(text).seeds == original.seeds
+
+
+def test_decode_uses_payload_tail():
+    name = 'nexus_remote_key.lua'
+    key = SAMPLES[name][0]
+    wrapper = _wrapper(name)
+    expected = decode(wrapper, 0, key=key).data
+    payload = wrapper.payloads[0]
+    wrapper.payloads[0] = payload[:-24] + bytes(24)
+    wrapper.key_tail = True
+    assert decode(wrapper, 0, key=key + payload[-24:].hex()).data == expected
+    with pytest.raises(RecoveryError, match='Adler checksum mismatch'):
+        decode(wrapper, 0, key=key)
+
+
 class _Response(io.BytesIO):
     def __enter__(self):
         return self
@@ -109,18 +168,28 @@ def test_fetch_key_reads_hex_response(monkeypatch):
     def fake_urlopen(request, timeout):
         seen['url'] = request.full_url
         seen['timeout'] = timeout
+        seen['user_agent'] = request.get_header('User-agent')
         return _Response(b' 5BA43EE29B3F600EEDDB37CFFED4A8B4\r\n')
 
     monkeypatch.setattr('nexus_deobfuscator.remote_key.urllib.request.urlopen', fake_urlopen)
     url = 'https://obfuscating.lol/k?b=jmu6qvrv75'
     assert fetch_key(url, timeout=5) == '5ba43ee29b3f600eeddb37cffed4a8b4'
     assert seen['url'] == url and seen['timeout'] == 5
+    # The key server turns away anything that does not identify as Roblox.
+    assert 'roblox' in seen['user_agent'].lower()
+
+
+def test_fetch_key_keeps_payload_tail(monkeypatch):
+    response = b'AB' * 16 + b'0F' * 100
+    monkeypatch.setattr('nexus_deobfuscator.remote_key.urllib.request.urlopen',
+                        lambda request, timeout: _Response(response))
+    assert fetch_key('https://example.test/k?b=x') == response.decode().lower()
 
 
 @pytest.mark.parametrize('response,pattern', [
     (b'not hex at all but long enough to reach the size check!', 'hexadecimal'),
     (b'abc', 'hexadecimal'),
-    (b'a' * 129, 'too long'),
+    (b'a' * (MAX_RESPONSE + 1), 'too long'),
     (b'\xff' * 32, 'ASCII'),
 ])
 def test_fetch_key_rejects_bad_responses(monkeypatch, response, pattern):

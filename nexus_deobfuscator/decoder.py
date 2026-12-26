@@ -19,7 +19,7 @@ import hashlib
 import zlib
 import zstandard
 from .errors import RecoveryError
-from .remote_key import apply_key, normalize_key
+from .remote_key import apply_key, apply_tail, normalize_key, tail_bytes
 from .wrapper import U32, Wrapper
 
 MAX_PAYLOAD = 16 * 1024 * 1024
@@ -94,6 +94,8 @@ def decode_with_root(wrapper: Wrapper, variant=0, *, numeric_mode='auto', key=No
         if key is None:
             raise RecoveryError(f'Payload requires the remote key from {wrapper.key_url}; '
                                 'supply it with --key HEX or --fetch-key')
+        if wrapper.key_tail:
+            blob = stage('remote_tail', apply_tail(blob, tail_bytes(key)))
         blob = stage('remote_key', apply_key(blob, normalize_key(key), wrapper.key_step))
     for index, transform in enumerate(wrapper.before):
         blob = stage(f'pre_{index}', transform.apply(blob))

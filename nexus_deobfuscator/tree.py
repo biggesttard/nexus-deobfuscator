@@ -687,6 +687,16 @@ class Printer:
             return True
         return False
 
+    @staticmethod
+    def _may_overwrite(key, count):
+        """Whether a later key can hit slots 1..count.
+
+        Lua stores positional fields after the keyed ones, so they would win over it.
+        """
+        if not isinstance(key, Lit) or key.bound is not None:
+            return True
+        return isinstance(key.value, (int, float)) and key.value in range(1, count + 1)
+
     def _table(self, table, indent):
         if not table.fields:
             return '{}'
@@ -708,7 +718,9 @@ class Printer:
         if converted and len(converted) == len(fields):
             # A trailing nil in a positional constructor is equivalent to ``[n] = nil``.
             fields = converted
-        elif converted and not any(field[0] == 'pos' for field in fields):
+        elif converted and not any(
+                field[0] == 'pos' or self._may_overwrite(field[1], len(converted))
+                for field in fields[len(converted):]):
             fields = converted + fields[len(converted):]
         table = Table.__new__(Table)
         table.fields = fields

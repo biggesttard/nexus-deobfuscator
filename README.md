@@ -121,7 +121,7 @@ Newer v4.3 wrappers change the transport and add a gate before decoding:
 - A 34-byte string is mixed into the integrity value after the 12 environment probes and before the stream seed is derived.
 - The loader requests a 32-character hex key from a per-script URL such as `https://obfuscating.lol/k?b=<id>` and subtracts a rolling mask from the payload before the two pre-permutation transforms. The mask step is randomized per build (`31` and `237` in the samples). Without the key the Adler-32 check fails and the loader returns an empty result.
 
-Because decoding is static by default, the key must be supplied with `--key HEX` or fetched explicitly with `--fetch-key`. Fetching performs the same plain HTTPS GET the wrapper performs at load time; nothing from the script is executed. The wrapper's `inspect` report includes `remote_key_required`, `remote_key_url` and `remote_key_step`.
+Because decoding is static by default, the key must be supplied with `--key HEX` or fetched explicitly with `--fetch-key`. Fetching performs the same plain HTTPS GET the wrapper performs at load time; nothing from the script is executed. The key server turns away anything that does not identify as Roblox, so the fetch sends `Roblox/WinInet`, the User-Agent used by `game:HttpGet` and `HttpService:GetAsync`. The wrapper's `inspect` report includes `remote_key_required`, `remote_key_url` and `remote_key_step`.
 
 | Example | Protected Lua | Recovered Luau | Key | Step |
 |---|---|---|---|---|
@@ -256,6 +256,10 @@ nexus-deobfuscator disassemble obfuscated.lua -o listing.txt
 
 `python -m nexus_deobfuscator …` works the same way.
 
+`--fetch-key` retrieves the key directly over HTTPS, with no Roblox Studio or game client involved. The key server only answers requests that identify as Roblox, so the fetch sends the same User-Agent as `game:HttpGet` and `HttpService:GetAsync` (`Roblox/WinInet`).
+
+A server can send altered data that still passes every checksum. Compare the shared protection code at the top of the output with a file in `outputs/` if strings or numbers look slightly off.
+
 ---
 
 ## CLI Reference
@@ -278,7 +282,7 @@ nexus-deobfuscator disassemble obfuscated.lua -o listing.txt
 | `--fallback` | Annotated low-level instruction listing |
 | `--variant INDEX` | Force a zero-based payload copy (default: the genuine one from the fingerprint) |
 | `--salvage` | Continue past section checksum mismatches |
-| `--key <hex>` | Remote key for wrappers that require one (`32+` hex characters) |
+| `--key <hex>` | Remote key for wrappers that require one (the full response, `32+` hex characters) |
 | `--fetch-key` | Fetch the remote key from the URL embedded in the wrapper (one HTTPS GET) |
 | `--budget <n>` | Lua instruction budget per `verify` run (minimum 1,000, rounded down to a multiple of 1,000) |
 

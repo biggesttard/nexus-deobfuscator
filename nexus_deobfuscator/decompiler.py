@@ -1465,14 +1465,12 @@ def _undeclare(decl, variables):
 
 
 def _expr_vars(exprs):
-    result = set()
-    for value in exprs:
-        for node in value.walk():
-            if isinstance(node, VarRef):
-                result.add(node.var)
-            if node.bound is not None:
-                result.add(node.bound)
-    return result
+    """Variables used by expressions, including inside the closures they contain.
+
+    ``local c = signal:Connect(function() c:Disconnect() end)`` would not see ``c``,
+    so such a declaration must stay separate from its assignment.
+    """
+    return stmt_vars(Return(list(exprs)))
 
 
 def _merge_from(stmts, index, pending, decl):

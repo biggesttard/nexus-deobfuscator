@@ -220,3 +220,61 @@ def test_literal_consumed_by_folded_branch_is_skipped():
     assert FlowGraph(program).start == 4
     program.instructions[0].operation = 'PUSH_FALSE'
     assert FlowGraph(program).start == 2
+
+
+def _loop_program(work_operand):
+    """while p1 do if p1 then <constant; pop> break end end return"""
+    return Prototype(
+        identifier='loop', seed=0, flags=0, opcode_bias=0, opcode_inverse=1,
+        opcode_salt=0, parameters=[b'1'], constants=[1], entry=0,
+        instructions=[
+            _instruction(0, 1, 1, 0, 'LOAD_NAME', stack_pop=0, stack_push=1, operand_mode='name'),
+            _instruction(1, 2, 12, 7, 'CONDITIONAL_JUMP', stack_pop=1, stack_push=0,
+                         control_flow='conditional-branch', branch_when='false'),
+            _instruction(2, 3, 1, 0, 'LOAD_NAME', stack_pop=0, stack_push=1, operand_mode='name'),
+            _instruction(3, 0, 12, 4, 'CONDITIONAL_JUMP', stack_pop=1, stack_push=0,
+                         control_flow='conditional-branch', branch_when='true'),
+            _instruction(4, 5, 1, 0, 'LOAD_NAME', stack_pop=0, stack_push=1, operand_mode='name'),
+            _instruction(5, 6, 2, 0, 'POP', stack_pop=1, stack_push=0),
+            _instruction(6, 7, 6, work_operand, 'JUMP', stack_pop=0, stack_push=0,
+                         control_flow='jump'),
+            _instruction(7, 8, 8, 0, 'RETURN_RANGE', stack_pop=None, stack_push=0,
+                         control_flow='return'),
+        ],
+        section_checksums=CHECKSUMS,
+    )
+
+
+def test_code_before_break_joins_the_loop_body():
+    from nexus_deobfuscator.flow import FlowGraph
+
+    loop = FlowGraph(_loop_program(7)).loops[0]
+    assert loop.follow == 7
+    assert 4 in loop.body and 7 not in loop.body
+
+
+def test_declaration_captured_by_its_own_initializer_stays_separate():
+    from nexus_deobfuscator.decompiler import _merge_declarations
+    from nexus_deobfuscator.tree import (
+        Assign, Call, Closure, Function, Global, LocalDecl, Return, Var, VarRef, VarTarget)
+
+    var = Var('conn', 'local', None)
+    closure = Closure(Function([], False, [Return([VarRef(var)])], 'child'))
+    body = [LocalDecl([VarTarget(var)], []),
+            Assign([VarTarget(var)], [Call(Global(b'connect'), [closure])]),
+            Return([VarRef(var)])]
+    _merge_declarations(body)
+    assert [type(item) for item in body] == [LocalDecl, Assign, Return]
+
+
+@pytest.mark.parametrize('last_key, expected', [
+    (1, '{[1] = "a", [2] = "b", [1] = "c"}'),
+    (4, '{"a", "b", [4] = "c"}'),
+])
+def test_repeated_table_index_keeps_assignment_order(last_key, expected):
+    from nexus_deobfuscator.tree import Lit, Printer, Table
+
+    table = Table()
+    table.fields = [('key', Lit(1), Lit(b'a')), ('key', Lit(2), Lit(b'b')),
+                    ('key', Lit(last_key), Lit(b'c'))]
+    assert Printer('luau').expr(table, 0) == expected

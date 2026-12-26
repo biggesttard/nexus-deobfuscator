@@ -120,6 +120,8 @@ class Wrapper:
     # Newer builds gate the payload on a key fetched from this URL at load time.
     key_url: str = ''
     key_step: int = 0
+    # Later builds also send the real end of the payload after the 32 key characters.
+    key_tail: bool = False
 
     @property
     def transport(self):
@@ -407,22 +409,53 @@ def _remote_key_step(block, key_var):
     raise RecoveryError('Unsupported remote key mask step')
 
 
+def _remote_key_tail(block, key_var):
+    """Whether the key block replaces the payload's end with the response's extra hex.
+
+    Layout, before the mask loop:
+      local H = S:sub(33)
+      if #H > 0 then
+        ... T = the bytes of H ...
+        if #T <= #P then P = P:sub(1, #P - #T) .. T end
+      end
+    """
+    extra = [name(x.targets[0]) for x in block.body
+             if isinstance(x, n.LocalAssign) and len(x.targets) == len(x.values) == 1
+             and re.fullmatch(re.escape(key_var) + r':sub\(\s*33\s*\)', source(x.values[0]))]
+    if not extra:
+        return False
+    for statement in block.body:
+        if not (isinstance(statement, n.If)
+                and source(statement.test) == f'#{extra[0]} > 0'):
+            continue
+        for part in walk(statement.body):
+            if (isinstance(part, n.Assign) and len(part.targets) == len(part.values) == 1
+                    and name(part.targets[0])):
+                payload = re.escape(name(part.targets[0]))
+                if re.fullmatch(payload + r':sub\(\s*1\s*,\s*#' + payload
+                                + r'\s*-\s*#(\w+)\s*\)\s*\.\.\s*\1', source(part.values[0])):
+                    return True
+    raise RecoveryError('Unsupported remote key payload tail')
+
+
 def _remote_key(body, payload_at, transforms_at):
     """Find the optional remote-key fetch and application before the transforms."""
     url = None
     step = None
+    tail = False
     for statement in body[payload_at:transforms_at]:
         if url is None:
             url = _key_url_in(statement)
         condition = _key_condition(statement)
         if condition:
             step = _remote_key_step(condition[1], condition[0])
+            tail = _remote_key_tail(condition[1], condition[0])
             break
     if url is not None and step is None:
         raise RecoveryError('Remote key URL without a recognised key check')
     if url is None and step is not None:
         raise RecoveryError('Remote key check without a fetch URL')
-    return url or '', step or 0
+    return url or '', step or 0, tail
 
 
 def extract(text):
@@ -464,6 +497,8 @@ def extract(text):
             payloads = [f.value.raw if f.value.raw.isascii() and '\\' not in f.value.raw
                         else f.value.s.decode('ascii') for f in fields]
         metadata = [table_numbers(x.values[0]) for x in body[payload_at + 1:payload_at + 6]]
+        # Newer builds pad the seed table; the loader only indexes one entry per payload.
+        metadata[0] = metadata[0][:len(payloads)]
         if any(len(row) != len(payloads) for row in metadata):
             raise RecoveryError("Payload metadata length mismatch")
         # Later builds put a byte string between the metadata and the alphabet. The
@@ -482,7 +517,7 @@ def extract(text):
                            if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.Call)
                            and isinstance(x.values[0].func, n.AnonymousFunction)]
         transforms_at = transform_nodes[0] if transform_nodes else len(body)
-        key_url, key_step = _remote_key(body, payload_at, transforms_at)
+        key_url, key_step, key_tail = _remote_key(body, payload_at, transforms_at)
         transforms = [extract_pre(x.values[0].func) for x in body
                       if isinstance(x, n.Assign) and x.values and isinstance(x.values[0], n.Call)
                       and isinstance(x.values[0].func, n.AnonymousFunction)]
@@ -578,7 +613,7 @@ def extract(text):
                         header, pc_mul, dispatch, handlers, interpreter, body,
                           genuine_variant(normalized, len(payloads)),
                           integrity_bytes, integrity_byte_multiplier,
-                          key_url, key_step)
+                          key_url, key_step, key_tail)
         return wrapper
     except (AttributeError, IndexError, StopIteration, TypeError) as exc:
         raise RecoveryError(f'Unsupported wrapper structure: {exc}') from exc

@@ -331,6 +331,7 @@ class FlowGraph:
         # Absorb single-entry regions that only return (e.g. ``if x then return end``)
         for loop in ordered:
             self._absorb_return_regions(loop)
+            self._absorb_break_regions(loop, ordered)
         for loop in ordered:
             exits = {target for node in loop.body for target in self.succ(node)
                      if target != EXIT and target not in loop.body}
@@ -344,11 +345,11 @@ class FlowGraph:
             for node in loop.body:
                 self.loop_of[node] = loop
 
-    def _closed_region(self, start, body):
+    def _closed_region(self, start, body, stop=None):
         region, pending = set(), [start]
         while pending:
             node = pending.pop()
-            if node in region or node == EXIT:
+            if node in region or node == EXIT or node == stop:
                 continue
             if node in body or not self.dominates(start, node):
                 return None
@@ -380,6 +381,48 @@ class FlowGraph:
             for region in closed.values():
                 current.body |= region
             current = current.parent
+
+    def _absorb_break_regions(self, loop, loops):
+        """Absorb code that runs just before a ``break``.
+
+        ``if found then work() break end`` leaves the loop at ``work()``, which then
+        joins the normal exit. Pick the join as the follow block when every other
+        exit is a single-entry region that only returns or reaches that join.
+        """
+        exits = sorted({target for node in loop.body for target in self.succ(node)
+                        if target != EXIT and target not in loop.body})
+        if len(exits) <= 1:
+            return
+        header = self.blocks[loop.header]
+        if header.kind == 'iter':
+            # Exhausting a generic for always continues at its follow block.
+            candidates = [header.targets[0]]
+        else:
+            shared = set.intersection(*(self._reachable_outside(x, loop.body) for x in exits))
+            candidates = sorted(shared, key=self.rpo_index.get)
+        for follow in candidates:
+            regions = [self._closed_region(x, loop.body, follow) for x in exits if x != follow]
+            if follow in loop.body or any(region is None for region in regions):
+                continue
+            absorbed = set().union(*regions)
+            for inner in loops:
+                if inner.header in absorbed and inner.parent is loop.parent:
+                    inner.parent = loop
+            current = loop
+            while current is not None:
+                current.body |= absorbed
+                current = current.parent
+            return
+
+    def _reachable_outside(self, start, body):
+        seen, pending = set(), [start]
+        while pending:
+            node = pending.pop()
+            if node in seen or node == EXIT or node in body:
+                continue
+            seen.add(node)
+            pending.extend(self.succ(node))
+        return seen
 
 
 @dataclass(eq=False)

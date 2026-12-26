@@ -93,7 +93,7 @@ def _resolve_key(wrapper, args):
 def _key_options(parser):
     group = parser.add_mutually_exclusive_group()
     group.add_argument('--key', metavar='HEX',
-                       help='remote key for wrappers that require one (32+ hex characters)')
+                       help='remote key for wrappers that require one (the full response, 32+ hex characters)')
     group.add_argument('--fetch-key', action='store_true',
                        help='fetch the remote key from the URL embedded in the wrapper')
 
